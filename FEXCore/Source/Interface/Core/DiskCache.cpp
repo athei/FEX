@@ -414,15 +414,17 @@ namespace DiskCache {
     LogMan::Msg::IFmt("Disk Cache features:");
     LogMan::Msg::IFmt("HostFeatures Hash: 0x{:016x}", HostFeatureHash.HostFeaturesHash);
     LogMan::Msg::IFmt("ProcessFeaturesHash: 0x{:02x}", ProcessFeaturesHash);
+    LogMan::Msg::IFmt("FloatFeaturesHash: 0x{:02x}", HostFeatureHash.FloatFeaturesHash);
 
-    constexpr size_t ProcessDataSize = sizeof(HostFeatureHash.ProcessFeaturesHash) + sizeof(uint8_t);
+    constexpr size_t ProcessDataSize = sizeof(HostFeatureHash.ProcessFeaturesHash) + sizeof(uint8_t) + sizeof(HostFeatureHash.FloatFeaturesHash);
     fextl::vector<uint8_t> BucketBytes(sizeof(MachineBucketData) + ProcessDataSize + SerializedConfig.size());
     memcpy(BucketBytes.data(), &MachineBucketData, sizeof(MachineBucketData));
 
-    // 64-bit mode, HostType and hardware TSO are in the ProcessBucket hash only instead of the MachineBucketHash
+    // 64-bit mode, HostType, hardware TSO, AFP, RPRES and BF16 are in the ProcessBucket hash only instead of the MachineBucketHash
     // These effect code-gen, but they aren't part of the MachineBucketHash, as it comes from Process state.
     memcpy(&BucketBytes[sizeof(MachineBucketData)], &HostFeatureHash.ProcessFeaturesHash, sizeof(HostFeatureHash.ProcessFeaturesHash));
     BucketBytes[sizeof(MachineBucketData) + sizeof(HostFeatureHash.ProcessFeaturesHash)] = CTX->IsHardwareTSOSupported();
+    BucketBytes[sizeof(MachineBucketData) + sizeof(HostFeatureHash.ProcessFeaturesHash) + sizeof(uint8_t)] = HostFeatureHash.FloatFeaturesHash;
     memcpy(BucketBytes.data() + sizeof(MachineBucketData) + ProcessDataSize, SerializedConfig.data(), SerializedConfig.size());
 
     uint64_t MachineBucketHash = XXH3_64bits(BucketBytes.data(), sizeof(MachineBucketData));

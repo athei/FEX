@@ -74,6 +74,11 @@ struct HostFeatures {
 
     // This hash is used to determine features that are different between process types.
     ProcessFeaturesHash ProcessFeaturesHash;
+
+    // AFP, RPRES and BF16 as this process uses them, which HostFeaturesHash leaves out. The Windows frontend turns AFP
+    // off for ARM64EC only, and RPRES and BF16 with it, so they differ between the ARM64EC and WOW64 processes of one
+    // prefix. In the machine hash they would put the two in different buckets, and each would prune the other's.
+    uint8_t FloatFeaturesHash;
   };
 
   [[nodiscard]]
@@ -83,6 +88,15 @@ struct HostFeatures {
     CacheHash Result {};
     memcpy(&Result.HostFeaturesHash, this, sizeof(uint64_t));
     Result.ProcessFeaturesHash = ProcessFeatures;
+
+    HostFeatures FloatFeatures {};
+    FloatFeatures.SupportsAFP = 1;
+    FloatFeatures.SupportsRPRES = 1;
+    FloatFeatures.SupportsBF16 = 1;
+    uint64_t FloatFeaturesMask {};
+    memcpy(&FloatFeaturesMask, &FloatFeatures, sizeof(uint64_t));
+    Result.HostFeaturesHash &= ~FloatFeaturesMask;
+    Result.FloatFeaturesHash = SupportsAFP | (SupportsRPRES << 1) | (SupportsBF16 << 2);
 
     return Result;
   }

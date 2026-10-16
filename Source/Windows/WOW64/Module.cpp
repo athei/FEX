@@ -639,12 +639,15 @@ void BTCpuProcessInit() {
   if (FEX::Windows::UnixLib::Available()) {
     FEXCore::DiskCache::SetFileMapper(FEX::Windows::UnixLib::MapFile);
   }
+  if (FEX::Windows::UnixLib::JITWriteProtectSupported()) {
+    FEX::Windows::Allocator::EnableJITWriteProtect();
+  }
 
   {
     auto HostFeatures =
       FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Wow64, FEX::Windows::UnixLib::GetPID());
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
-    CTX->SetCPUIDHostFeatures(FEX::Windows::FetchCPUFeatures().GetCPUIDFeatureRegisters());
+    CTX->SetCPUIDHostFeatures(FEX::Windows::FetchCPUIDFeatureRegisters());
   }
 
   CTX->SetSignalDelegator(SignalDelegator.get());

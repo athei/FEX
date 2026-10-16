@@ -75,6 +75,18 @@ FEX::CPUFeatures FetchCPUFeatures() {
   return Features;
 }
 
+FEXCore::CPUID::ARMFeatureRegisters FetchCPUIDFeatureRegisters() {
+  auto Registers = FetchCPUFeatures().GetCPUIDFeatureRegisters();
+
+  HKEY Key = OpenProcessorKey(0);
+  if (!Key) {
+    ERROR_AND_DIE_FMT("Couldn't detect CPU features");
+  }
+  Registers.CTR = ReadRegU64(Key, "CP 5801");
+  RegCloseKey(Key);
+  return Registers;
+}
+
 FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum HostType, uint32_t ProcessPID) {
   FEX::CPUFeatures Features = FetchCPUFeatures();
 

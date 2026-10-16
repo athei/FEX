@@ -38,6 +38,21 @@ bool TryEnableHardwareTSO();
 bool SetKernelUnalignedAtomicControl(uint64_t Flags);
 
 void VirtualTHPControl(const void* Ptr, size_t Size, FEXCore::Allocator::THPControl Control);
+
+/**
+ * @brief Whether Wine backs JIT code buffers with MAP_JIT memory (macOS).
+ * The memory is per-thread W^X where the host supports that, otherwise writable and executable at once.
+ * Only the modules enable it, through Allocator::EnableJITWriteProtect, so that tools linking this
+ * file don't pull in the JIT allocator.
+ */
+bool JITWriteProtectSupported();
+
+/**
+ * @brief Switches the calling thread's access to JIT code memory between writable and executable.
+ * Installed as FEXCore's JIT write-protect hook when Wine backs JIT code with MAP_JIT memory (macOS).
+ * Does nothing on a host without per-thread W^X.
+ */
+void JITWriteProtect(bool Protect);
 void VirtualName(const char* Name, const void* Ptr, size_t Size);
 
 struct SHMSlotResult {

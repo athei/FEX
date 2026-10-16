@@ -698,7 +698,9 @@ public:
 
   FEXCore::CPUID::ARMFeatureRegisters GetCPUIDFeatureRegisters() const {
     uint64_t CTR = 0;
-#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR)
+    // Windows takes CTR_EL0 from the registry, see FEX::Windows::FetchCPUIDFeatureRegisters: macOS traps reads of it
+    // from user space, so it can't be read under Wine there.
+#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR) && !defined(_WIN32)
     __asm volatile("mrs %[ctr], ctr_el0" : [ctr] "=r"(CTR));
 #endif
 

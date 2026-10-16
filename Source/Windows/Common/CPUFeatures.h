@@ -35,4 +35,9 @@ private:
 };
 
 FEX::CPUFeatures FetchCPUFeatures();
+
+/**
+ * @brief The ID registers FEX exposes through CPUID, with CTR_EL0 from the registry
+ */
+FEXCore::CPUID::ARMFeatureRegisters FetchCPUIDFeatureRegisters();
 } // namespace FEX::Windows

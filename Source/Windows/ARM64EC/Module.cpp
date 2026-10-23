@@ -1424,7 +1424,7 @@ NTSTATUS ThreadInit() {
 
   // Default segment setup.
   auto Frame = Thread->CurrentFrame;
-  auto NewSegments = new FEXCore::Core::CPUState::gdt_segment[32];
+  auto NewSegments = new FEXCore::Core::CPUState::gdt_segment[32]();
 
   // Setup initial code-segment GDT
   auto& GDT = NewSegments[FEXCore::Core::CPUState::DEFAULT_USER_CS];
@@ -1432,6 +1432,22 @@ NTSTATUS ThreadInit() {
   FEXCore::Core::CPUState::SetGDTLimit(&GDT, 0xF'FFFFU);
   GDT.L = 1; // L = Long Mode = 64-bit
   GDT.D = 0; // D = Default Operand SIze = Reserved
+  // A present user code segment: execute/read and accessed, not a system descriptor
+  GDT.Type = 0xB;
+  GDT.S = 1;
+  GDT.DPL = 3;
+  GDT.P = 1;
+
+  // The data segments Windows gives user code, 0x2b (whose base the context sets to the TEB's for GS) and 0x53 (the
+  // 32-bit TEB's): present read/write data of DPL 3, which SS takes. An SS load of an entry left zero faults, as of the
+  // ones Windows has there, the 32-bit code segment at 0x23 among them.
+  for (const size_t Index : {5, 10}) {
+    auto& Data = NewSegments[Index];
+    Data.Type = 0x3;
+    Data.S = 1;
+    Data.DPL = 3;
+    Data.P = 1;
+  }
 
   Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &NewSegments[0];
   // TODO: LDTs are currently unsupported, mirror them to GDT.

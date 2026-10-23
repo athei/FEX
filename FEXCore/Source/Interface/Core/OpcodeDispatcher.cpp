@@ -4428,6 +4428,34 @@ Ref OpDispatchBuilder::SegmentLoadFaults(Ref Selector, uint32_t SegmentReg) {
   // Past the end of its table. The null selector, index 0 of the GDT, passes this.
   Ref Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::UGE, Index, Entries, Constant(1), Constant(0));
 
+  if (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX) {
+    // SS can't be null. The rest depends on the descriptor. For a selector past the end of its table, which faults
+    // anyway, read entry 0 instead of past the table.
+    Ref Null = _And(OpSize::i32Bit, Selector, Constant(0xfffc));
+    Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::EQ, Null, Constant(0), Constant(1), Fault);
+
+    Ref Offset =
+      _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::UGE, Index, Entries, Constant(0), _And(OpSize::i32Bit, Selector, Constant(0xfff8)));
+    Ref TableBase = _LoadContextGPRIndexed(Table, OpSize::i64Bit, offsetof(FEXCore::Core::CPUState, segment_arrays[0]), 8);
+    Ref Descriptor = _LoadMemGPR(OpSize::i64Bit, TableBase, Offset, OpSize::i8Bit, MemOffsetType::UXTW, 1);
+
+#ifdef _WIN32
+    // SS takes only a present, writable data segment of DPL 3 through a selector of RPL 3, the CPL of user code. The
+    // Windows frontends fill in their code segment and the data segments Windows gives user code. The entries they
+    // leave zero read as system descriptors and fault, as the kernel, system and other code descriptors at those
+    // places do on Windows. The access byte (bits 47:40) holds P (7), DPL (6:5), S (4), the code bit of the type (3)
+    // and, for data, W (1); the RPL goes above it.
+    Ref Access = _Bfe(OpSize::i64Bit, 8, 40, Descriptor);
+    Ref Checked = _And(OpSize::i32Bit, _Bfi(OpSize::i32Bit, 2, 8, Access, Selector), Constant(0x3fa));
+    Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::NEQ, Checked, Constant(0x3f2), Constant(1), Fault);
+#else
+    // SS also can't be a code segment. The Linux frontend leaves S, DPL and P of its GDT entries zero, so the type is
+    // all it can check. S (bit 44) and the code bit of the type (bit 43) are both set for a code segment.
+    Ref CodeBits = _Bfe(OpSize::i64Bit, 2, 43, Descriptor);
+    Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::EQ, CodeBits, Constant(3), Constant(1), Fault);
+#endif
+  }
+
   return Fault;
 }
 

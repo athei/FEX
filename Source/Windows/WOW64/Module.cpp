@@ -750,7 +750,8 @@ static bool RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEX
   BOOL FirstChance = TRUE;
 
   // Needs to be stored in not a stack-variable otherwise WINE can overwrite it on NtRaiseException.
-  FrontendData->TmpRecord = FEX::Windows::HandleGuestException(Fault, *Rec, GuestContext->Eip, GuestContext->Eax, GuestContext->Ecx, FirstChance);
+  FrontendData->TmpRecord =
+    FEX::Windows::HandleGuestException(ThreadCreationMutex, Fault, *Rec, GuestContext->Eip, GuestContext->Eax, GuestContext->Ecx, FirstChance);
   const bool Retry = FEX::Windows::ApplyFetchFault(FrontendData->TmpRecord, [FrontendData](uint64_t Address) {
     std::scoped_lock Lock(ThreadCreationMutex);
     return InvalidationTracker->HandleFetchFault(Address, FrontendData->LastFetchRetry);

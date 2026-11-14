@@ -1435,7 +1435,9 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   WOW64_CONTEXT* WowContext = Context::ReconstructWowContext(Context);
 
   LogMan::Msg::DFmt("pc: {:X} eip: {:X} code: {:X}", Context->Pc, WowContext->Eip, Exception->ExceptionCode);
-  if (Exception::RaiseException(Thread, Ptrs->ExceptionRecord, WowContext, Thread->CurrentFrame->SynchronousFaultData)) {
+  EXCEPTION_RECORD GuestException = *Exception;
+  FEX::Windows::ApplyCodeValidationFault(*CTX, Thread, GuestException, Context->Pc, WowContext->Eip);
+  if (Exception::RaiseException(Thread, &GuestException, WowContext, Thread->CurrentFrame->SynchronousFaultData)) {
     // The thread state is in the frame, so this only has to get back into the dispatcher, as for a suspend
     Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
     Context->X1 = 0; // Clear ENTRY_FILL_SRA_SINGLE_INST_REG

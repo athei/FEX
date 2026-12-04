@@ -258,9 +258,13 @@ public:
     return false;
   }
 
+  // Whether the instruction gets a RIP entry, which a fault in the middle of a block, such as inline SMC, needs to resume
+  // at the faulting instruction. A fault at an instruction without one resumes at the last instruction before it that
+  // has one, and runs the instructions in between again.
   static bool CanHaveSideEffects(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
     if (TableInfo) {
-      if (TableInfo->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) {
+      // A memory offset (MOV A0-A3) is a literal operand that is an address
+      if (TableInfo->Flags & (X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS | X86Tables::InstFlags::FLAGS_MEM_OFFSET)) {
         // If it is marked as having memory access then always say it has a side-effect.
         // Not always true but better to be safe.
         return true;
@@ -280,7 +284,8 @@ public:
       }
 
       // This isn't guaranteed that all of these types will access memory, but be safe.
-      return Operand.IsGPRDirect() || Operand.IsGPRIndirect() || Operand.IsRIPRelative() || Operand.IsSIB();
+      return Operand.IsGPRDirect() || Operand.IsGPRIndirect() || Operand.IsGPRIndirectRelocation() || Operand.IsRIPRelative() ||
+             Operand.IsRIPRelativeRelocation() || Operand.IsSIB() || Operand.IsSIBRelocation();
     };
 
     CanHaveSideEffects |= HasPotentialMemoryAccess(Op->Dest);

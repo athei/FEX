@@ -116,6 +116,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
     ExecutableRangeBase = RangeInfo.Base;
     ExecutableRangeEnd = RangeInfo.Base + RangeInfo.Size;
     ExecutableRangeWritable = RangeInfo.Writable;
+    ExecutableRangeValidated = RangeInfo.ValidateCode;
 
     if (RangeInfo.Size == 0) {
       // Return the number of bytes that couldn't be decoded.
@@ -124,6 +125,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
 
     // An instruction can start in one range and end in the next
     BlockInfo.InWritableRange |= RangeInfo.Writable;
+    InstInValidatedRange |= RangeInfo.ValidateCode;
 
     uint64_t RangeRemainingSize = ExecutableRangeEnd - Address;
     if (RemainingSize > RangeRemainingSize) {
@@ -133,6 +135,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
   }
 
   BlockInfo.InWritableRange |= ExecutableRangeWritable;
+  InstInValidatedRange |= ExecutableRangeValidated;
   // Say all bytes are readable.
   return Size;
 }
@@ -1715,9 +1718,16 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       LastFieldReadSize = 0;
       // Cleared so that it says after the decode whether this instruction has a byte in a writable range
       const bool WasInWritableRange = std::exchange(BlockInfo.InWritableRange, false);
+      InstInValidatedRange = false;
       BlockIt->BlockStatus = DecodeInstruction(OpAddress);
+      // Writes to the range don't fault, so the block checks its instructions as FEX_SMCCHECKS=full does
+      if (InstInValidatedRange) {
+        BlockIt->ForceFullSMCDetection = true;
+        BlockInfo.InValidatedRange = true;
+      }
       if (BlockInfo.InWritableRange || KeepsAllInsts) {
         auto& Inst = FetchedInsts.emplace_back();
+        FetchedInstsSorted = false;
         Inst.Address = OpAddress;
         Inst.Size = std::min(InstructionSize, UnfetchedOffset);
         Inst.Writable = BlockInfo.InWritableRange;
@@ -1878,6 +1888,18 @@ bool Decoder::CodeMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code
   });
 }
 
+bool Decoder::InstMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code) {
+  // The IR of a large block checks many instructions, so they are looked up by address
+  if (!FetchedInstsSorted) {
+    std::ranges::sort(FetchedInsts, {}, &FetchedInst::Address);
+    FetchedInstsSorted = true;
+  }
+  // A decode that read the address more than once has an entry for each read, and the block was made from one of them
+  return std::ranges::all_of(std::ranges::equal_range(FetchedInsts, Address, {}, &FetchedInst::Address), [&](const FetchedInst& Inst) {
+    return Inst.Size <= Code.size() && std::memcmp(Code.data(), Inst.Bytes.data(), Inst.Size) == 0;
+  });
+}
+
 void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
   BlockInfo.TotalInstructionCount = 0;
@@ -1928,6 +1950,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
 
   BlockInfo.CodePages = {CurrentCodePage};
   BlockInfo.InWritableRange = false;
+  BlockInfo.InValidatedRange = false;
   FetchedInsts.clear();
   // A compile copies the guest's bytes again
   InstBytesStart = nullptr;

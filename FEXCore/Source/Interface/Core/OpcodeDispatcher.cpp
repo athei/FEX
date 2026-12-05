@@ -146,6 +146,17 @@ void OpDispatchBuilder::IRETOp(OpcodeArgs) {
     RaiseGPIf(Op, SegmentLoadFaults(NewCS, FEXCore::X86Tables::DecodeFlags::FLAG_CS_PREFIX));
   }
 
+#ifdef _WIN32
+  // The Linux frontend gives 64-bit guests a null SS, which guests push back for IRET, so only Windows checks it.
+  if (Is64BitMode) {
+    // In 64-bit mode IRET also pops SS, the fifth slot of the frame, and raises #GP before changing any state for a
+    // selector a load of SS faults on.
+    Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
+    Ref NewSS = _LoadMemGPR(OpSize::i16Bit, Add(OpSize::i64Bit, OldSP, 4 * IR::OpSizeToSize(GPRSize)), OpSize::i16Bit);
+    RaiseGPIf(Op, SegmentLoadFaults(NewSS, FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX));
+  }
+#endif
+
   Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
 
   // RIP (64/32/16 bits)

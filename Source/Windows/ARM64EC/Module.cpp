@@ -1755,6 +1755,8 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
     }
   }
   auto ThreadState = CPUArea.ThreadState();
+  // The readers of the slot take a null one for a thread without FEX state, see ResetToConsistentState
+  CPUArea.ThreadState() = nullptr;
 
   // The doorbell is part of the frame freed below. The hardware TSO hooks in Module.S read through this pointer on
   // the syscalls that follow (NtTerminateThread), so they must not see a stale one. Another thread is suspended here

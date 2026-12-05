@@ -67,10 +67,12 @@ $end_info$
 #include <wine/unixlib.h>
 
 struct TLS {
+  // Slots of the 64-bit TEB below WOW64_TLS_MAX_NUMBER, which ntdll reserves in a WOW64 process, that no Wine code
+  // writes. Slot 16 is not one of them: 64-bit ntdll keeps errno there (NTDLL_TLS_ERRNO).
   enum class Slot : size_t {
     ENTRY_CONTEXT = WOW64_TLS_MAX_NUMBER - 1,
     CONTROL_WORD = WOW64_TLS_MAX_NUMBER - 2,
-    THREAD_STATE = WOW64_TLS_MAX_NUMBER - 3,
+    THREAD_STATE = WOW64_TLS_MAX_NUMBER - 5,
     CACHED_CALLRET_SP = WOW64_TLS_MAX_NUMBER - 4,
   };
 

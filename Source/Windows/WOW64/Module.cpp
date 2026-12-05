@@ -1304,6 +1304,8 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
     }
     auto ThreadState = TLS.ThreadState();
 
+    // The readers of the slot take a null one for a thread without FEX state, see BTCpuResetToConsistentStateImpl
+    TLS.ThreadState() = nullptr;
     if (!Self) {
       TLS.CpuArea() = nullptr;
     }

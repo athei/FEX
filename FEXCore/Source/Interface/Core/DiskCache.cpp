@@ -1040,7 +1040,11 @@ namespace DiskCache {
     // The check reports a change on every run, also once the code is readable again, so each hit would run the block
     // to the check, drop it there and compile from it. Without an entry, the next compile reads the code again.
     if (HasConstantCodeCheck) {
-      LogMan::Msg::IFmt("DiskCache: not storing the block at {:#x}, a full SMC check couldn't read its code", GuestRIP);
+      LogMan::Msg::IFmt("DiskCache: not storing the block at {:#x}, a full SMC check couldn't read its code or found it changed", GuestRIP);
+      return false;
+    }
+    // Its checks are only needed while this process leaves the page writable, and a hit on such a page is never used
+    if (DecodedBlockInfo->InValidatedRange) {
       return false;
     }
     // check for any reloc targets outside of our jurisdiction

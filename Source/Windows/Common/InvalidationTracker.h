@@ -2,10 +2,12 @@
 #pragma once
 
 #include <FEXCore/Utils/IntervalList.h>
+#include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/fextl/map.h>
 #include <FEXCore/fextl/vector.h>
 #include <atomic>
+#include <bitset>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -81,6 +83,8 @@ public:
   // write to memory this returns false for can't affect any code.
   bool OverlapsExecutableInterval(uint64_t Address, uint64_t Size);
   void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
+  // Makes a page FEX trapped writable again after a write fault. A page whose writes keep faulting, see CountWriteFault,
+  // isn't trapped again: code compiled from it checks its instructions instead.
   bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress);
 
   // Invalidates code in the input interval and unprotects any RWX intervals in it, which code compiled from it then
@@ -120,6 +124,11 @@ private:
   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRangeLocked(uint64_t Address);
   bool ProtIsEffectivelyExecutable(ULONG Prot) const;
   void ForgetFetchFaultPages(uint64_t Begin, uint64_t End);
+  // Called wherever a range leaves RWXIntervals, as ValidatedIntervals and WriteFaults only hold pages of it
+  void ForgetValidatedPages(FEXCore::IntervalList<uint64_t>::Interval Range);
+  // Records a write fault at Address and returns whether its page now goes into ValidatedIntervals. Called with
+  // IntervalsLock held.
+  bool CountWriteFault(uint64_t Address);
 
   void DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
   void DisableSMCDetection();
@@ -172,6 +181,22 @@ private:
   // IntervalsLock, see TrackExecutableMapping and HandleFetchFault.
   fextl::map<uint64_t, uint64_t> FetchFaultPages;
   uint64_t FetchFaultGeneration {};
+
+  // The pages of RWXIntervals that FEX leaves writable for good, as their writes kept faulting. Every block compiled
+  // from them checks its instructions before it runs them (ValidateCode), so a write needs no fault. A page goes in with
+  // the code invalidation mutex held exclusively, after its code was invalidated, so no block that skips the checks is
+  // left or being compiled. It leaves with RWXIntervals, before its code is invalidated, so the blocks that check
+  // themselves go too. Protected by IntervalsLock.
+  FEXCore::IntervalList<uint64_t> ValidatedIntervals;
+  // The write faults of each page of RWXIntervals that took one, see CountWriteFault. Protected by IntervalsLock.
+  struct WriteFaultHistory {
+    // The 8-byte slots of the page that took a write fault
+    std::bitset<FEXCore::Utils::FEX_PAGE_SIZE / 8> Slots;
+    // When the current window of repeated faults started, in performance counter ticks, and how many it has
+    uint64_t WindowStart {};
+    uint32_t Repeats {};
+  };
+  fextl::map<uint64_t, WriteFaultHistory> WriteFaults;
 
   bool MonoBackpatcherDetectionPending {false};
   uint64_t MonoBase {0};

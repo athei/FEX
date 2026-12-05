@@ -63,6 +63,9 @@ public:
     // Some of the decoded code lies in a writable executable range. A store into such a range can hit the running
     // code, and inline SMC handling then applies to the whole compiled unit, not only to the block that holds the page.
     bool InWritableRange {};
+    // Some of the decoded code lies in a range whose code is validated, see ExecutableRangeInfo::ValidateCode. The
+    // blocks with an instruction there have ForceFullSMCDetection.
+    bool InValidatedRange {};
     fextl::vector<DecodedBlocks> Blocks;
     fextl::set<uint64_t> EntryPoints;
     fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
@@ -104,6 +107,10 @@ public:
   // Whether Code, a copy of the guest's memory at Address, holds every decoded instruction that lies in it as the
   // decoder read it. The decoder keeps all instructions for this only while the disk cache is written.
   bool CodeMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code) const;
+
+  // Whether Code, a copy of the guest's memory at Address, holds what the decoder read of each instruction it decoded
+  // at Address. An instruction it didn't keep, see FetchedInst, lies in a range the guest can't write to.
+  bool InstMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code);
 
 private:
   // To pass any information from instruction prefixes
@@ -171,6 +178,9 @@ private:
   uint64_t ExecutableRangeBase {};
   uint64_t ExecutableRangeEnd {};
   bool ExecutableRangeWritable {};
+  bool ExecutableRangeValidated {};
+  // Whether a byte of the instruction being decoded lies in a validated range
+  bool InstInValidatedRange {};
   bool HitNonExecutableRange {};
   bool HitBadRelocation {};
   uint32_t HitBreakpoint {~0U};
@@ -227,6 +237,8 @@ private:
     std::array<uint8_t, MAX_INST_SIZE> Bytes;
   };
   fextl::vector<FetchedInst> FetchedInsts;
+  // Whether FetchedInsts is sorted by Address, see InstMatchesDecoded
+  bool FetchedInstsSorted {};
 
   // This is for multiblock data tracking
   uint64_t EntryPoint {};

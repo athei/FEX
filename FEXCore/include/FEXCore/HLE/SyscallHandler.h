@@ -21,6 +21,8 @@ struct ExecutableRangeInfo {
   uint64_t Base;
   uint64_t Size;
   bool Writable;
+  // Writes to the range don't fault, so code compiled from it checks each instruction before it runs it
+  bool ValidateCode {};
 };
 
 class SyscallHandler;

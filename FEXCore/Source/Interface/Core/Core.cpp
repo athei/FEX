@@ -851,10 +851,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
 
           // Fault-safe, as the decoder's reads are, see Decoder::FetchInstBytes. Bytes that went away since the decoder
-          // read them count as changed, so the block drops itself here, and the next compile stops at them.
+          // read them count as changed, so the block drops itself here, and the next compile stops at them. So do bytes
+          // that changed since the decode: the check has to be of the code the block was made from, and a page whose
+          // writes don't fault, see ExecutableRangeInfo::ValidateCode, can change at any time.
           std::array<uint8_t, 16> Code;
           IR::Ref CodeChanged {};
-          if (FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Code.data(), ExistingCodePtr, DecodedInfo->InstSize) == DecodedInfo->InstSize) {
+          if (FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Code.data(), ExistingCodePtr, DecodedInfo->InstSize) == DecodedInfo->InstSize &&
+              Thread->FrontendDecoder->InstMatchesDecoded(InstAddress, {Code.data(), DecodedInfo->InstSize})) {
             auto Value = FEXCore::Utils::crc32(Code.data(), DecodedInfo->InstSize);
             auto CRC = WantsDiskCachePatching ?
                          Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
@@ -1120,6 +1123,12 @@ ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_
   {
     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
     Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
+    // A cached block need not check its instructions, so none runs from a page whose writes don't fault, see
+    // ExecutableRangeInfo::ValidateCode
+    if (Hit && std::ranges::any_of(Hit->GuestPages,
+                                   [&](uint64_t Page) { return SyscallHandler->QueryGuestExecutableRange(Thread, Page).ValidateCode; })) {
+      Hit.reset();
+    }
     if (Hit && !DiskCache.IsValidating()) {
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
       if (LoadedCode.BlockBegin) {

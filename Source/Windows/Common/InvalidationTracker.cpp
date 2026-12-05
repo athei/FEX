@@ -89,6 +89,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
       if (!ProtIsWritable(Prot) && CodeLockHeld && GuestQueriesFixed) {
         // FixMemoryInfo gives this process's queries the guest's protection, so this is the guest's own RX
         RWXIntervals.Remove(ProtInterval);
+        ForgetValidatedPages(ProtInterval);
         TrappedIntervals.Remove(ProtInterval);
         OtherProtectedIntervals.Remove(ProtInterval);
       } else if (!ProtIsWritable(Prot) && CodeLockHeld) {
@@ -100,6 +101,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
           const auto End = Query.Size ? std::min<uint64_t>(ProtInterval.End, Begin + Query.Size) : ProtInterval.End;
           if (!Query.Enclosed) {
             RWXIntervals.Remove({Begin, End});
+            ForgetValidatedPages({Begin, End});
           }
           Begin = End;
         }
@@ -108,6 +110,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
     } else if (XIntervals.Intersect(ProtInterval)) {
       XIntervals.Remove(ProtInterval);
       RWXIntervals.Remove(ProtInterval);
+      ForgetValidatedPages(ProtInterval);
       TrappedIntervals.Remove(ProtInterval);
       OtherProtectedIntervals.Remove(ProtInterval);
       if (DEPDisabled) {
@@ -180,6 +183,7 @@ void InvalidationTracker::HandleCrossProcessProtectNotification(uint64_t Address
               OtherProtectedIntervals.Remove({Page, End});
             } else {
               RWXIntervals.Remove({Page, End});
+              ForgetValidatedPages({Page, End});
               TrappedIntervals.Remove({Page, End});
             }
             Page = End;
@@ -336,6 +340,7 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
     for (const auto& Interval : DEPPromotedIntervals) {
       XIntervals.Remove(Interval);
       RWXIntervals.Remove(Interval);
+      ForgetValidatedPages(Interval);
       TrappedIntervals.Remove(Interval);
       OtherProtectedIntervals.Remove(Interval);
     }
@@ -415,6 +420,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
     std::unique_lock Lock(IntervalsLock);
     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+    ForgetValidatedPages({SectionBase, SectionBase + SectionSize});
     TrappedIntervals.Remove({SectionBase, SectionBase + SectionSize});
     OtherProtectedIntervals.Remove({SectionBase, SectionBase + SectionSize});
     ForgetFetchFaultPages(SectionBase, SectionBase + SectionSize);
@@ -461,6 +467,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
     }
     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+    ForgetValidatedPages({AlignedBase, AlignedBase + AlignedSize});
     TrappedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
     OtherProtectedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
     ForgetFetchFaultPages(AlignedBase, AlignedBase + AlignedSize);
@@ -520,7 +527,8 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
     {
       std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
 
-      InvalidateIntervalInternalLocked(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
+      const auto Page = FaultAddress & FEXCore::Utils::FEX_PAGE_MASK;
+      InvalidateIntervalInternalLocked(Page, FEXCore::Utils::FEX_PAGE_SIZE);
 
       // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
       const auto Untrap = [FaultAddress](ULONG Prot) {
@@ -533,6 +541,14 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
       // either way is the guest's access violation, not one to retry.
       if (!Untrap(UntrapProt) && !Untrap(UntrapProt == PAGE_READWRITE ? PAGE_WRITECOPY : PAGE_EXECUTE_WRITECOPY)) {
         return false;
+      }
+
+      // The page has no code now, and no compile runs until the mutex is released, see ValidatedIntervals
+      std::unique_lock IntervalsGuard(IntervalsLock);
+      if (RWXIntervals.Query(FaultAddress).Enclosed && CountWriteFault(FaultAddress)) {
+        LogMan::Msg::DFmt("Checking code instead of trapping writes: {:X} - {:X}", Page, Page + FEXCore::Utils::FEX_PAGE_SIZE);
+        ValidatedIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
+        WriteFaults.erase(Page);
       }
     }
     DetectMonoBackpatcherBlock(Thread, HostPc);
@@ -605,6 +621,39 @@ bool InvalidationTracker::TrackExecutableMapping(uint64_t Address) {
 
 void InvalidationTracker::ForgetFetchFaultPages(uint64_t Begin, uint64_t End) {
   FetchFaultPages.erase(FetchFaultPages.lower_bound(Begin), FetchFaultPages.lower_bound(End));
+}
+
+void InvalidationTracker::ForgetValidatedPages(FEXCore::IntervalList<uint64_t>::Interval Range) {
+  ValidatedIntervals.Remove(Range);
+  WriteFaults.erase(WriteFaults.lower_bound(Range.Offset & FEXCore::Utils::FEX_PAGE_MASK), WriteFaults.lower_bound(Range.End));
+}
+
+// A page stops being trapped once writes to addresses of it that faulted before fault ValidateRepeats times within
+// ValidateWindowMs, as data that shares its page with code does. Each fault costs about 30 us on an M5 Max: the
+// exception, the untrap, the invalidation and the compile that traps the page again. So the page is left writable once
+// its faults cost about 4 ms in a second. The checks of its code then cost little: a loop of 4000 instructions took
+// 0.69 us on such a page and 0.67 us in a page that is never written. Faults at addresses that didn't fault before
+// don't count: a guest JIT that appends code to a page that already runs code keeps it trapped, and that code
+// unchecked.
+static constexpr uint32_t ValidateRepeats = 128;
+static constexpr uint64_t ValidateWindowMs = 1000;
+
+bool InvalidationTracker::CountWriteFault(uint64_t Address) {
+  auto& History = WriteFaults[Address & FEXCore::Utils::FEX_PAGE_MASK];
+  const auto Slot = (Address & ~FEXCore::Utils::FEX_PAGE_MASK) / 8;
+  if (!History.Slots.test(Slot)) {
+    History.Slots.set(Slot);
+    return false;
+  }
+  // Read with IntervalsLock held, so the counts of a page see the time go forward
+  LARGE_INTEGER Now, Frequency;
+  NtQueryPerformanceCounter(&Now, &Frequency);
+  const uint64_t Ticks = Now.QuadPart;
+  if (!History.Repeats || Ticks - History.WindowStart > ValidateWindowMs * Frequency.QuadPart / 1000) {
+    History.WindowStart = Ticks;
+    History.Repeats = 0;
+  }
+  return ++History.Repeats >= ValidateRepeats;
 }
 
 InvalidationTracker::FetchFault InvalidationTracker::HandleFetchFault(uint64_t Address, FetchRetry& LastRetry) {
@@ -698,7 +747,23 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRangeLocke
   const auto XResult = XIntervals.Query(Address);
   const auto RWXResult = RWXIntervals.Query(Address);
   if (RWXResult.Enclosed) {
-    return {RWXResult.Interval.Offset, RWXResult.Interval.End - RWXResult.Interval.Offset, true};
+    auto Begin = RWXResult.Interval.Offset;
+    auto End = RWXResult.Interval.End;
+    // A range is either validated or not throughout, so the validated pages cut the interval
+    if (ValidatedIntervals.Intersect(RWXResult.Interval)) {
+      const auto Validated = ValidatedIntervals.Query(Address);
+      if (Validated.Enclosed) {
+        Begin = std::max(Begin, Validated.Interval.Offset);
+        End = std::min(End, Validated.Interval.End);
+        return {Begin, End - Begin, true, true};
+      }
+      // Validated pages can come before Address too, so the range starts at its page
+      Begin = std::max(Begin, Address & FEXCore::Utils::FEX_PAGE_MASK);
+      if (Validated.Size) {
+        End = std::min(End, Validated.Interval.Offset);
+      }
+    }
+    return {Begin, End - Begin, true};
   } else if (RWXResult.Size && RWXResult.Size < XResult.Size) {
     return {XResult.Interval.Offset, RWXResult.Interval.Offset - XResult.Interval.Offset, false};
   }
@@ -898,21 +963,36 @@ bool InvalidationTracker::ProtectRWXIntervalsLocked(uint64_t Address, uint64_t S
           ProtectWith(UntrapProt == PAGE_READWRITE ? PAGE_WRITECOPY : PAGE_EXECUTE_WRITECOPY);
         }
       };
-      const auto ChunkEnd = std::min(End, Address + Query.Size);
-      if (!ForWriteLocked) {
-        std::scoped_lock TrappedLock(TrappedIntervalsLock);
-        TrappedIntervals.Insert({Address & FEXCore::Utils::FEX_PAGE_MASK, ChunkEnd});
-        // Before the protect, whose syscall orders it before any query that sees the trap
-        AnyTrapped.store(true, std::memory_order_relaxed);
-      }
-      if (ForWriteLocked || UntrackedWrites.empty()) {
-        Protect(Address, ChunkEnd);
-      } else {
-        // Pages an untracked write is filling stay writable until it ends, see BeginUntrackedWrite
-        for (auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK; Page < ChunkEnd; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
-          if (std::ranges::none_of(UntrackedWrites, [Page](const auto& Write) { return Page >= Write.first && Page < Write.second; })) {
-            Protect(std::max(Page, Address), std::min(Page + FEXCore::Utils::FEX_PAGE_SIZE, ChunkEnd));
+      const auto ProtectPart = [&](uint64_t PartBase, uint64_t PartEnd) {
+        if (!ForWriteLocked) {
+          std::scoped_lock TrappedLock(TrappedIntervalsLock);
+          TrappedIntervals.Insert({PartBase & FEXCore::Utils::FEX_PAGE_MASK, PartEnd});
+          // Before the protect, whose syscall orders it before any query that sees the trap
+          AnyTrapped.store(true, std::memory_order_relaxed);
+        }
+        if (ForWriteLocked || UntrackedWrites.empty()) {
+          Protect(PartBase, PartEnd);
+        } else {
+          // Pages an untracked write is filling stay writable until it ends, see BeginUntrackedWrite
+          for (auto Page = PartBase & FEXCore::Utils::FEX_PAGE_MASK; Page < PartEnd; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+            if (std::ranges::none_of(UntrackedWrites, [Page](const auto& Write) { return Page >= Write.first && Page < Write.second; })) {
+              Protect(std::max(Page, PartBase), std::min(Page + FEXCore::Utils::FEX_PAGE_SIZE, PartEnd));
+            }
           }
+        }
+      };
+      const auto ChunkEnd = std::min(End, Address + Query.Size);
+      if (ForWriteLocked) {
+        ProtectPart(Address, ChunkEnd);
+      } else {
+        // Validated pages stay writable, see ValidatedIntervals
+        for (auto PartBase = Address; PartBase < ChunkEnd;) {
+          const auto Validated = ValidatedIntervals.Query(PartBase);
+          const auto PartEnd = Validated.Size ? std::min<uint64_t>(ChunkEnd, PartBase + Validated.Size) : ChunkEnd;
+          if (!Validated.Enclosed) {
+            ProtectPart(PartBase, PartEnd);
+          }
+          PartBase = PartEnd;
         }
       }
     } else if (!Query.Size) {

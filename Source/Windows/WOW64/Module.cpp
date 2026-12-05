@@ -126,6 +126,7 @@ struct FrontendThreadData {
   bool NotifyEnteredSyscallCallback {};
   // Set from the first to the second notification around a syscall that takes code away, see NotifyAroundSyscall
   bool HoldsCodeLock {};
+  FEX::Windows::InvalidationTracker::FetchRetry LastFetchRetry {};
   CHPE_V2_CPU_AREA_INFO CpuArea {};
   // The guest's FPCR rounding mode and flush to zero when the thread last left the JIT, with the x87 control word and
   // MXCSR at that time, see Context::RestoreGuestFPCR.
@@ -741,20 +742,42 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
 } // namespace Context
 
 namespace Exception {
-static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEXCEPTION_RECORD Rec, WOW64_CONTEXT* GuestContext,
+// Raises the guest exception of Rec, or returns true if the thread must run the instruction again instead, see
+// ApplyFetchFault. The caller then gets back into the dispatcher, with the thread state in the frame.
+static bool RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEXCEPTION_RECORD Rec, WOW64_CONTEXT* GuestContext,
                            FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault) {
   auto FrontendData = GetFrontendThreadData(Thread);
   BOOL FirstChance = TRUE;
 
   // Needs to be stored in not a stack-variable otherwise WINE can overwrite it on NtRaiseException.
   FrontendData->TmpRecord = FEX::Windows::HandleGuestException(Fault, *Rec, GuestContext->Eip, GuestContext->Eax, GuestContext->Ecx, FirstChance);
-  if (Rec->ExceptionCode == EXCEPTION_SINGLE_STEP) {
+  const bool Retry = FEX::Windows::ApplyFetchFault(FrontendData->TmpRecord, [FrontendData](uint64_t Address) {
+    std::scoped_lock Lock(ThreadCreationMutex);
+    return InvalidationTracker->HandleFetchFault(Address, FrontendData->LastFetchRetry);
+  });
+  if (Retry) {
+    // The instruction had its single step already: as from a context a handler continues with, TF comes back blocked for it.
+    CTX->SetFlagsFromCompactedEFLAGS(Thread, GuestContext->EFlags);
+    return true;
+  }
+
+  if (FrontendData->TmpRecord.ExceptionCode == EXCEPTION_SINGLE_STEP) {
     GuestContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
   }
   // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
 
   Context::UnlockJITContext();
   NtRaiseException(&FrontendData->TmpRecord, GetTLS().EntryContext(), FirstChance);
+  return false;
+}
+
+// Gets back into the dispatcher from a synchronous fault, at the top of its loop with the static registers filled from
+// Frame, on Sp, the stack its blocks run on. The fault came from a block, so nothing else is on that stack.
+__attribute__((naked)) static void EnterDispatcherFillSRA(FEXCore::Core::CpuStateFrame* Frame, uint64_t Sp, uint64_t LoopTop) {
+  asm("mov sp, x1;"
+      "mov x28, x0;" // STATE
+      "mov x1, xzr;" // Clear ENTRY_FILL_SRA_SINGLE_INST_REG
+      "br x2;");
 }
 
 [[noreturn]]
@@ -768,7 +791,10 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
   EXCEPTION_RECORD Record = FEX::Windows::ReconstructExceptionRecordFromSynchronousFault(Frame->SynchronousFaultData);
 
   // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
-  RaiseException(Thread, &Record, WowContext, Frame->SynchronousFaultData);
+  if (RaiseException(Thread, &Record, WowContext, Frame->SynchronousFaultData)) {
+    FEX::Windows::HardwareTSO::EnsureOn(Frame);
+    EnterDispatcherFillSRA(Frame, Frame->ReturningStackLocation, SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA);
+  }
 
   ERROR_AND_DIE_FMT("This should always noreturn");
 }
@@ -1385,7 +1411,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   WOW64_CONTEXT* WowContext = Context::ReconstructWowContext(Context);
 
   LogMan::Msg::DFmt("pc: {:X} eip: {:X} code: {:X}", Context->Pc, WowContext->Eip, Exception->ExceptionCode);
-  Exception::RaiseException(Thread, Ptrs->ExceptionRecord, WowContext, Thread->CurrentFrame->SynchronousFaultData);
+  if (Exception::RaiseException(Thread, Ptrs->ExceptionRecord, WowContext, Thread->CurrentFrame->SynchronousFaultData)) {
+    // The thread state is in the frame, so this only has to get back into the dispatcher, as for a suspend
+    Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
+    Context->X1 = 0; // Clear ENTRY_FILL_SRA_SINGLE_INST_REG
+    return true;
+  }
   return false;
 }
 

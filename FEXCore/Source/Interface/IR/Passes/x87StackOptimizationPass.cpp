@@ -374,6 +374,9 @@ private:
   void StoreStackValueAtOffset_Slow(Ref Value, uint8_t Offset = 0, bool SetValid = true, Ref IntValue = nullptr, bool Single = false);
   // Reads the top of the stack as a 64-bit integer on the slow path.
   Ref LoadStackValueInt64_Slow(bool Truncate);
+  // Converts the 64-bit float Value to a 64-bit integer as FISTP m64 or
+  // FISTTP m64 does.
+  Ref ConvertToInt64(Ref Value, bool Truncate);
   // Update Top value in slow path for a pop
   void UpdateTopForPop_Slow(bool InvalidateTag = true);
   void UpdateTopForPush_Slow();
@@ -933,19 +936,34 @@ inline void X87StackOptimization::StoreStackValueAtOffset_Slow(Ref Value, uint8_
   }
 }
 
-Ref X87StackOptimization::LoadStackValueInt64_Slow(bool Truncate) {
-  const auto Convert = [&](Ref Value) -> Ref {
-    if (Truncate) {
-      return IREmit->_Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, Value);
-    }
-    return IREmit->_Vector_FToS(OpSize::i128Bit, OpSize::i64Bit, Value);
-  };
+Ref X87StackOptimization::ConvertToInt64(Ref Value, bool Truncate) {
+  // NaN and values out of range give the integer indefinite value, -2^63, as
+  // x87 does with invalid operation masked. fcvtzs alone gives 0 for NaN and
+  // saturates; frint64x and frint64z give -2^63 for those. The operations are
+  // vector ones: with AFP's FPCR.NEP a scalar one merges into its destination
+  // and waits for the register's last writer.
+  if (Features.SupportsFRINTTS) {
+    Ref Rounded = IREmit->_Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, Value, !Truncate, OpSize::i64Bit);
+    return IREmit->_Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, Rounded);
+  }
 
+  if (!Truncate) {
+    Value = IREmit->_Vector_FToI(OpSize::i128Bit, OpSize::i64Bit, Value, RoundMode::Host);
+  }
+  // Below -2^63 saturates to -2^63 already.
+  Ref Converted = IREmit->_Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, Value);
+  Ref MaxF = IREmit->_LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_CVTMAX_F64_I64);
+  Ref InRange = IREmit->_VFCMPGT(OpSize::i128Bit, OpSize::i64Bit, MaxF, Value);
+  Ref Indefinite = IREmit->_VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, GetConstant(0x8000'0000'0000'0000));
+  return IREmit->_VBSL(OpSize::i64Bit, InRange, Converted, Indefinite);
+}
+
+Ref X87StackOptimization::LoadStackValueInt64_Slow(bool Truncate) {
   Ref Value = LoadStackValueAtOffset_Slow();
   Value = SubstituteDouble(Value, ToDouble(Value, TopSingleCache[0]));
   if (FlushValuesPending[0]) {
     // Written in this block: the slot in memory is stale.
-    return TopIntCache[0] ? TopIntCache[0] : Convert(Value);
+    return TopIntCache[0] ? TopIntCache[0] : ConvertToInt64(Value, Truncate);
   }
 
   // The value is the one in memory, so the integer next to it describes it if
@@ -954,7 +972,7 @@ Ref X87StackOptimization::LoadStackValueInt64_Slow(bool Truncate) {
   Ref Int = IREmit->_LoadMemFPR(OpSize::i64Bit, GetOffsetTopAddressWithCache_Slow(0), IREmit->_InlineConstant(MMBaseOffset() + 8),
                                 OpSize::i64Bit, MemOffsetType::SXTX, 1);
   Ref Same = IREmit->_VFCMPEQ(OpSize::i64Bit, OpSize::i64Bit, Value, IREmit->_Vector_SToF(OpSize::i64Bit, OpSize::i64Bit, Int));
-  return IREmit->_VBSL(OpSize::i64Bit, Same, Int, Convert(Value));
+  return IREmit->_VBSL(OpSize::i64Bit, Same, Int, ConvertToInt64(Value, Truncate));
 }
 
 inline Ref X87StackOptimization::RotateRight8(uint32_t V, Ref Amount) {
@@ -1856,12 +1874,8 @@ void X87StackOptimization::Run(IREmitter* Emit) {
           Result = LoadStackValueInt64_Slow(Op->Truncate);
         } else if (Value->Source && Value->Source->Integer) {
           Result = Value->Source->Node;
-        } else if (Op->Truncate) {
-          Result = IREmit->_Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit,
-                                         SubstituteDouble(Value->StackDataNode, ToDouble(Value->StackDataNode, Value->Single)));
         } else {
-          Result = IREmit->_Vector_FToS(OpSize::i128Bit, OpSize::i64Bit,
-                                        SubstituteDouble(Value->StackDataNode, ToDouble(Value->StackDataNode, Value->Single)));
+          Result = ConvertToInt64(SubstituteDouble(Value->StackDataNode, ToDouble(Value->StackDataNode, Value->Single)), Op->Truncate);
         }
 
         IREmit->ReplaceUsesWithAfter(CodeNode, Result, CodeNode);

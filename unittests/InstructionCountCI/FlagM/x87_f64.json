@@ -3749,7 +3749,7 @@
       ]
     },
     "fisttp dword [rax]": {
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 14,
       "Comment": [
         "0xdb !11b /1"
       ],
@@ -3757,6 +3757,7 @@
         "ldrb w20, [x28, #1051]",
         "add x21, x28, x20, lsl #4",
         "ldr d2, [x21, #1056]",
+        "frint32z v2.2d, v2.2d",
         "fcvtzs w21, d2",
         "str w21, [x4]",
         "add w21, w20, #0x1 (1)",
@@ -3778,8 +3779,8 @@
         "ldrb w20, [x28, #1051]",
         "add x20, x28, x20, lsl #4",
         "ldr d2, [x20, #1056]",
-        "frinti d0, d2",
-        "fcvtzs w20, d0",
+        "frint32x v2.2d, v2.2d",
+        "fcvtzs w20, d2",
         "str w20, [x4]"
       ]
     },
@@ -3792,8 +3793,8 @@
         "ldrb w20, [x28, #1051]",
         "add x21, x28, x20, lsl #4",
         "ldr d2, [x21, #1056]",
-        "frinti d0, d2",
-        "fcvtzs w21, d0",
+        "frint32x v2.2d, v2.2d",
+        "fcvtzs w21, d2",
         "str w21, [x4]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -6021,7 +6022,7 @@
       ]
     },
     "fisttp qword [rax]": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 18,
       "Comment": [
         "0xdd !11b /1"
       ],
@@ -6032,6 +6033,7 @@
         "ldr d3, [x21, #1064]",
         "scvtf d4, d3",
         "fcmeq d4, d2, d4",
+        "frint64z v2.2d, v2.2d",
         "fcvtzs v2.2d, v2.2d",
         "bsl v4.8b, v3.8b, v2.8b",
         "str d4, [x4]",
@@ -8982,7 +8984,7 @@
       ]
     },
     "fisttp word [rax]": {
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 20,
       "Comment": [
         "0xdf !11b /1"
       ],
@@ -8990,10 +8992,17 @@
         "ldrb w20, [x28, #1051]",
         "add x21, x28, x20, lsl #4",
         "ldr d2, [x21, #1056]",
-        "fcvtzs x21, d2",
+        "frint32z v2.2d, v2.2d",
+        "fcvtzs w21, d2",
+        "sxth w22, w21",
+        "mov w23, #0x8000",
+        "mrs x24, nzcv",
+        "cmp w21, w22",
+        "csel w21, w21, w23, eq",
         "strh w21, [x4]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
+        "msr nzcv, x24",
         "strb w21, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
         "mov w22, #0x1",
@@ -9003,7 +9012,7 @@
       ]
     },
     "fist word [rax]": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 12,
       "Comment": [
         "0xdf !11b /2"
       ],
@@ -9011,13 +9020,19 @@
         "ldrb w20, [x28, #1051]",
         "add x20, x28, x20, lsl #4",
         "ldr d2, [x20, #1056]",
-        "frinti d0, d2",
-        "fcvtzs x20, d0",
-        "strh w20, [x4]"
+        "frint32x v2.2d, v2.2d",
+        "fcvtzs w20, d2",
+        "sxth w21, w20",
+        "mov w22, #0x8000",
+        "mrs x23, nzcv",
+        "cmp w20, w21",
+        "csel w20, w20, w22, eq",
+        "strh w20, [x4]",
+        "msr nzcv, x23"
       ]
     },
     "fistp word [rax]": {
-      "ExpectedInstructionCount": 14,
+      "ExpectedInstructionCount": 20,
       "Comment": [
         "0xdf !11b /3"
       ],
@@ -9025,11 +9040,17 @@
         "ldrb w20, [x28, #1051]",
         "add x21, x28, x20, lsl #4",
         "ldr d2, [x21, #1056]",
-        "frinti d0, d2",
-        "fcvtzs x21, d0",
+        "frint32x v2.2d, v2.2d",
+        "fcvtzs w21, d2",
+        "sxth w22, w21",
+        "mov w23, #0x8000",
+        "mrs x24, nzcv",
+        "cmp w21, w22",
+        "csel w21, w21, w23, eq",
         "strh w21, [x4]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
+        "msr nzcv, x24",
         "strb w21, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
         "mov w22, #0x1",

@@ -134,11 +134,32 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
     Ref data = _ReadStackValueInt64(Truncate);
     StoreResultFPR_WithOpSize(Op, Op->Dest, data, OpSize::i64Bit, OpSize::i8Bit);
   } else {
+    // NaN and values out of range store the integer indefinite value, the
+    // lowest integer of the size, as x87 does with invalid operation masked.
+    // fcvtzs alone gives 0 for NaN and saturates. The rounding is a vector
+    // operation: with AFP's FPCR.NEP a scalar one merges into its
+    // destination and waits for the register's last writer.
     Ref data = _ReadStackValue(0);
-    if (Truncate) {
-      data = _Float_ToGPR_ZS(Size == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, OpSize::i64Bit, data);
+    if (CTX->HostFeatures.SupportsFRINTTS) {
+      // frint32x and frint32z give -2^31 for those.
+      data = _Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, data, !Truncate, OpSize::i32Bit);
+      data = _Float_ToGPR_ZS(OpSize::i32Bit, OpSize::i64Bit, data);
     } else {
-      data = _Float_ToGPR_S(Size == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, OpSize::i64Bit, data);
+      if (!Truncate) {
+        data = _Vector_FToI(OpSize::i128Bit, OpSize::i64Bit, data, RoundMode::Host);
+      }
+      // Below -2^31 saturates to -2^31 already.
+      Ref Converted = _Float_ToGPR_ZS(OpSize::i32Bit, OpSize::i64Bit, data);
+      Ref MaxF = LoadAndCacheNamedVectorConstant(OpSize::i64Bit, NAMED_VECTOR_CVTMAX_F64_I32);
+      Ref Indefinite = Constant(0x8000'0000);
+      data = _Select(OpSize::i32Bit, OpSize::i64Bit, CondClass::FGT, MaxF, data, Converted, Indefinite);
+    }
+    if (Size == OpSize::i16Bit) {
+      // The 32-bit result is in range if it is the sign extension of its low
+      // 16 bits.
+      Ref Extended = _Sbfe(OpSize::i32Bit, 16, 0, data);
+      Ref Indefinite = Constant(0x8000);
+      data = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::EQ, data, Extended, data, Indefinite);
     }
     StoreResultGPR_WithOpSize(Op, Op->Dest, data, Size, OpSize::i8Bit,
                               CTX->IsVectorAtomicTSOEnabled() ? MemoryAccessType::DEFAULT : MemoryAccessType::NONTSO);

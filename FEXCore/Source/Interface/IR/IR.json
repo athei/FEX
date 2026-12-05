@@ -3320,6 +3320,7 @@
         "Desc": [
           "Reduced precision only: converts the top of the stack to a 64-bit signed integer in the low 64 bits of an FPR.",
           "Rounds with the host rounding mode, or towards zero if Truncate is set.",
+          "NaN and values out of range give the integer indefinite value, -2^63.",
           "If the value was pushed by PushStackInt64 and not modified since, returns that integer unchanged."
         ],
         "DestSize": "OpSize::i64Bit",

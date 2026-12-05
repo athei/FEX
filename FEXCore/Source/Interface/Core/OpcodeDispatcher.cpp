@@ -139,30 +139,11 @@ void OpDispatchBuilder::IRETOp(OpcodeArgs) {
   const auto GPRSize = GetGPROpSize();
 
   {
-    // A null code segment selector raises #GP(0) before IRET changes any state. Check it before the pops below
-    // move RSP.
+    // IRET raises #GP before changing any state if the code selector is null or past the end of its table. Check it
+    // before the pops below move RSP, so the fault reports RIP at the IRET with the frame still on the stack.
     Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
     Ref NewCS = _LoadMemGPR(OpSize::i16Bit, Add(OpSize::i64Bit, OldSP, IR::OpSizeToSize(GPRSize)), OpSize::i16Bit);
-    Ref CSIndex = _And(OpSize::i32Bit, NewCS, Constant(0xfffc));
-
-    auto CondJump_ = CondJump(CSIndex, CondClass::NEQ);
-    auto FaultBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
-    SetFalseJumpTarget(CondJump_, FaultBlock);
-    SetCurrentCodeBlock(FaultBlock);
-    StartNewBlock();
-
-    _StoreContextGPR(GPRSize, GetRelocatedPC(Op, -Op->InstSize), offsetof(FEXCore::Core::CPUState, rip));
-    Break(FEXCore::IR::BreakDefinition {
-      .ErrorRegister = 0,
-      .Signal = Core::FAULT_SIGSEGV,
-      .TrapNumber = X86State::X86_TRAPNO_GP,
-      .si_code = 0x80,
-    });
-
-    auto ValidBlock = CreateNewCodeBlockAfter(FaultBlock);
-    SetTrueJumpTarget(CondJump_, ValidBlock);
-    SetCurrentCodeBlock(ValidBlock);
-    StartNewBlock();
+    RaiseGPIf(Op, SegmentLoadFaults(NewCS, FEXCore::X86Tables::DecodeFlags::FLAG_CS_PREFIX));
   }
 
   Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
@@ -4441,12 +4422,15 @@ Ref OpDispatchBuilder::SegmentLoadFaults(Ref Selector, uint32_t SegmentReg) {
   // Past the end of its table. The null selector, index 0 of the GDT, passes this.
   Ref Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::UGE, Index, Entries, Constant(1), Constant(0));
 
-  if (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX) {
-    // SS can't be null. The rest depends on the descriptor. For a selector past the end of its table, which faults
-    // anyway, read entry 0 instead of past the table.
+  // A null selector is legal for a data segment, but not for SS or CS.
+  if (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX || SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_CS_PREFIX) {
     Ref Null = _And(OpSize::i32Bit, Selector, Constant(0xfffc));
     Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::EQ, Null, Constant(0), Constant(1), Fault);
+  }
 
+  if (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX) {
+    // The rest depends on the descriptor. For a selector past the end of its table, which faults anyway, read entry 0
+    // instead of past the table.
     Ref Offset =
       _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::UGE, Index, Entries, Constant(0), _And(OpSize::i32Bit, Selector, Constant(0xfff8)));
     Ref TableBase = _LoadContextGPRIndexed(Table, OpSize::i64Bit, offsetof(FEXCore::Core::CPUState, segment_arrays[0]), 8);

@@ -764,10 +764,19 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRangeLocke
       }
     }
     return {Begin, End - Begin, true};
-  } else if (RWXResult.Size && RWXResult.Size < XResult.Size) {
-    return {XResult.Interval.Offset, RWXResult.Interval.Offset - XResult.Interval.Offset, false};
   }
-  return {XResult.Interval.Offset, XResult.Interval.End - XResult.Interval.Offset, false};
+  // The decoder takes the range's flags for each address in it that it decodes later, so the range stops at the RWX
+  // intervals on both sides. Code on such a page would otherwise be compiled as not writable, and on a validated page
+  // without its checks.
+  auto Begin = XResult.Interval.Offset;
+  const auto Next = std::ranges::upper_bound(RWXIntervals, Address, {}, &FEXCore::IntervalList<uint64_t>::Interval::End);
+  if (Next != RWXIntervals.begin()) {
+    Begin = std::max(Begin, std::prev(Next)->End);
+  }
+  if (RWXResult.Size && RWXResult.Size < XResult.Size) {
+    return {Begin, RWXResult.Interval.Offset - Begin, false};
+  }
+  return {Begin, XResult.Interval.End - Begin, false};
 }
 
 void InvalidationTracker::DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc) {

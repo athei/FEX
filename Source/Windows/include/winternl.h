@@ -482,6 +482,8 @@ typedef enum _MEMORY_INFORMATION_CLASS {
   MemoryWineLoadUnixLibByNameWow64,
   MemoryWineUnloadUnixLib,
 #endif
+  // Wine extension: whether another mapping can write the view at an address (ULONG)
+  MemoryWineSharedWrite = 1100,
   MemoryFexStatsShm = 2000,
 } MEMORY_INFORMATION_CLASS;
 

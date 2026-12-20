@@ -130,6 +130,10 @@ struct FrontendThreadData {
   bool InUntrackedWrite {};
   uint64_t UntrackedWriteAddress {};
   uint64_t UntrackedWriteSize {};
+  // The range of the thread's last write Wine notified, whose flush kernelbase's WriteProcessMemory makes next, see
+  // BTCpuFlushInstructionCache2
+  uint64_t LastNotifiedWriteAddress {};
+  uint64_t LastNotifiedWriteSize {};
   CHPE_V2_CPU_AREA_INFO CpuArea {};
   // The guest's FPCR rounding mode and flush to zero when the thread last left the JIT, with the x87 control word and
   // MXCSR at that time, see Context::RestoreGuestFPCR.
@@ -1485,9 +1489,26 @@ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
   return STATUS_SUCCESS;
 }
 
+// wow64 calls this for a flush of this process's own, and in the cross-process work for one another process queued.
+// Only an own flush that isn't the one kernelbase's WriteProcessMemory makes after its write, of the range Wine just
+// notified, tells that the writer of a view flushes, see InvalidationTracker::HandleWriterFlush. A queued one can be
+// the flush of another process's WriteProcessMemory, which doesn't tell anything about the view's writer.
 void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
   ScopedSyscallCallback Callback;
+  auto* Data = GetCurrentFrontendThreadData();
+  bool WriterFlush = false;
+  if (Data) {
+    const bool OfNotifiedWrite =
+      Data->LastNotifiedWriteAddress == reinterpret_cast<uint64_t>(Address) && Data->LastNotifiedWriteSize == static_cast<uint64_t>(Size);
+    Data->LastNotifiedWriteAddress = 0;
+    Data->LastNotifiedWriteSize = 0;
+    WriterFlush = !Data->InCrossProcessWork && !OfNotifiedWrite;
+  }
+
   std::scoped_lock Lock(ThreadCreationMutex);
+  if (WriterFlush) {
+    InvalidationTracker->HandleWriterFlush(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+  }
   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 }
 
@@ -1527,6 +1548,10 @@ void __wine_notify_memory_write(void* Address, SIZE_T Size, BOOL After) {
   }
 
   auto* FrontendData = GetFrontendThreadData(ThreadState);
+  if (After) {
+    FrontendData->LastNotifiedWriteAddress = reinterpret_cast<uint64_t>(Address);
+    FrontendData->LastNotifiedWriteSize = static_cast<uint64_t>(Size);
+  }
   if (!After) {
     // The lookup takes IntervalsLock, a FEX lock, see EnterSyscallCallback
     if (ScopedSyscallCallback Callback; !InvalidationTracker->MayBeTrapped(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {

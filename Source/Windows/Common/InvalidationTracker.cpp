@@ -9,6 +9,7 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include "InvalidationTracker.h"
 #include <algorithm>
+#include <ntstatus.h>
 #include <windef.h>
 #include <winternl.h>
 
@@ -424,6 +425,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
     TrappedIntervals.Remove({SectionBase, SectionBase + SectionSize});
     OtherProtectedIntervals.Remove({SectionBase, SectionBase + SectionSize});
     ForgetFetchFaultPages(SectionBase, SectionBase + SectionSize);
+    ForgetSharedWritePages({SectionBase, SectionBase + SectionSize});
     UnmappingSection = {SectionBase, SectionBase + SectionSize};
   }
 
@@ -461,8 +463,10 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
     // in FinishSectionUnmap. So a free outside of both has no block to invalidate.
     if (!XIntervals.Intersect({AlignedBase, AlignedBase + AlignedSize}) &&
         FetchFaultPages.lower_bound(AlignedBase) == FetchFaultPages.lower_bound(AlignedBase + AlignedSize)) {
-      // A page another process took out of the intervals stays recorded, see HandleCrossProcessProtectNotification
+      // A page another process took out of the intervals stays recorded, see HandleCrossProcessProtectNotification, and
+      // a page a protect took out keeps its answer, see SharedWriteIntervals
       OtherProtectedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+      ForgetSharedWritePages({AlignedBase, AlignedBase + AlignedSize});
       return;
     }
     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
@@ -471,6 +475,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
     TrappedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
     OtherProtectedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
     ForgetFetchFaultPages(AlignedBase, AlignedBase + AlignedSize);
+    ForgetSharedWritePages({AlignedBase, AlignedBase + AlignedSize});
   }
 
   InvalidateIntervalInternal(AlignedBase, AlignedSize, CodeLockHeld);
@@ -610,6 +615,8 @@ bool InvalidationTracker::TrackExecutableMapping(uint64_t Address) {
 
   const auto Base = reinterpret_cast<uint64_t>(Info.BaseAddress);
   AddExecutableInterval({Base, Base + Info.RegionSize}, Info.Protect);
+  // Before the trap below, which leaves out a view another mapping can write
+  CheckSharedWrite(Address, Info);
   // A block on the page before a page of the range counts that page among its code pages, as the decoder adds the page of
   // the longest instruction it could find, and outside the intervals that trapped nothing. The lookup cache only traps a
   // page when it first holds code, so the range is trapped now.
@@ -617,6 +624,122 @@ bool InvalidationTracker::TrackExecutableMapping(uint64_t Address) {
     ProtectRWXIntervalsLocked(Base, Info.RegionSize, false);
   }
   return true;
+}
+
+void InvalidationTracker::CheckSharedWrite(uint64_t Address, const MEMORY_BASIC_INFORMATION& Info) {
+  if (SharedWriteUnsupported || SharedWriteCheckedIntervals.Query(Address).Enclosed) {
+    return;
+  }
+
+  const auto Base = reinterpret_cast<uint64_t>(Info.BaseAddress);
+  const FEXCore::IntervalList<uint64_t>::Interval Region {Base, Base + Info.RegionSize};
+  // Only a view of a section that isn't an image can be mapped twice. Without SMC detection nothing checks the code. Once
+  // the process's writers flush, nothing is checked either, see WriterFlushes.
+  if (Info.Type == MEM_MAPPED && !SMCDetectionDisabled && !WriterFlushes.load(std::memory_order_relaxed)) {
+    ULONG Shared {};
+    const auto Status =
+      NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryWineSharedWrite, &Shared, sizeof(Shared), nullptr);
+    if (Status == STATUS_INVALID_INFO_CLASS) {
+      LogMan::Msg::IFmt("Wine can't tell views that another mapping can write, their code runs unchecked");
+      SharedWriteUnsupported = true;
+      return;
+    }
+    if (NT_SUCCESS(Status) && Shared) {
+      LogMan::Msg::DFmt("Checking code of a view another mapping can write: {:X} - {:X}", Region.Offset, Region.End);
+      SharedWriteIntervals.Insert(Region);
+    }
+  }
+  SharedWriteCheckedIntervals.Insert(Region);
+}
+
+void InvalidationTracker::CheckSharedWrite(uint64_t Address) {
+  if (SharedWriteUnsupported || SharedWriteCheckedIntervals.Query(Address).Enclosed) {
+    return;
+  }
+
+  MEMORY_BASIC_INFORMATION Info;
+  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {
+    // Not asked again for the page until it is freed
+    const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
+    SharedWriteCheckedIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
+    return;
+  }
+  CheckSharedWrite(Address, Info);
+}
+
+void InvalidationTracker::ForgetSharedWritePages(FEXCore::IntervalList<uint64_t>::Interval Range) {
+  SharedWriteIntervals.Remove(Range);
+  SharedWriteCheckedIntervals.Remove(Range);
+}
+
+void InvalidationTracker::HandleWriterFlush(uint64_t Address, uint64_t Size) {
+  const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+  const auto AlignedEnd = (Address + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+  if (AlignedEnd <= AlignedBase || WriterFlushes.load(std::memory_order_relaxed)) {
+    return;
+  }
+
+  // Whether the range touches a view another mapping can write. A flush of private memory or of an image tells nothing.
+  // Pages a compile asked about are looked up; Wine is asked about the others, as a writer can flush before its code
+  // first runs. The answer isn't recorded, and the flag is set below with the lock held exclusively, so the queries run
+  // without the lock.
+  const bool TouchesSharedWrite = [&] {
+    {
+      std::shared_lock Lock(IntervalsLock);
+      if (SharedWriteUnsupported) {
+        return false;
+      }
+      if (SharedWriteIntervals.Intersect({AlignedBase, AlignedEnd})) {
+        return true;
+      }
+    }
+    for (auto Begin = AlignedBase; Begin < AlignedEnd;) {
+      {
+        std::shared_lock Lock(IntervalsLock);
+        if (const auto Known = SharedWriteCheckedIntervals.Query(Begin); Known.Enclosed) {
+          Begin += Known.Size;
+          continue;
+        }
+      }
+      MEMORY_BASIC_INFORMATION Info;
+      if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Begin), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {
+        return false;
+      }
+      if (Info.Type == MEM_MAPPED) {
+        ULONG Shared {};
+        if (NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Begin), MemoryWineSharedWrite, &Shared,
+                                            sizeof(Shared), nullptr)) &&
+            Shared) {
+          return true;
+        }
+      }
+      Begin = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize;
+    }
+    return false;
+  }();
+  if (!TouchesSharedWrite) {
+    return;
+  }
+
+  // Once per process. Held exclusively, so no compile is making checked code meanwhile, and the checked code goes below.
+  std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+  fextl::vector<FEXCore::IntervalList<uint64_t>::Interval> Checked;
+  {
+    std::unique_lock Lock(IntervalsLock);
+    if (WriterFlushes.load(std::memory_order_relaxed)) {
+      return;
+    }
+    // Once per process, and the only trace of the switch, so it is logged at info level
+    LogMan::Msg::IFmt("A writer of a view another mapping can write flushes, no view is checked from now on");
+    WriterFlushes.store(true, std::memory_order_relaxed);
+    Checked.assign(SharedWriteIntervals.begin(), SharedWriteIntervals.end());
+    SharedWriteIntervals.Clear();
+  }
+
+  // So the code compiles again without the checks
+  for (const auto& Interval : Checked) {
+    InvalidateIntervalInternalLocked(Interval.Offset, Interval.End - Interval.Offset);
+  }
 }
 
 void InvalidationTracker::ForgetFetchFaultPages(uint64_t Begin, uint64_t End) {
@@ -720,7 +843,7 @@ void InvalidationTracker::HandleCompileReadFault(uint64_t Address) {
 FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
   {
     std::shared_lock Lock(IntervalsLock);
-    if (XIntervals.Query(Address).Enclosed) {
+    if (XIntervals.Query(Address).Enclosed && (SharedWriteUnsupported || SharedWriteCheckedIntervals.Query(Address).Enclosed)) {
       return QueryExecutableRangeLocked(Address);
     }
   }
@@ -736,14 +859,48 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
   // exclusively. A free, protect or commit that takes code away holds that mutex from before its
   // syscall on, see ProtectTakesCodeAway, so no compile gets here during one. An unmap doesn't, as UnmappingSection
   // already keeps what a compile finds here out of the intervals, see TrackExecutableMapping.
+  // A view another mapping can write is asked about here too, see SharedWriteIntervals.
   std::unique_lock Lock(IntervalsLock);
-  if (!XIntervals.Query(Address).Enclosed && !TrackExecutableMapping(Address)) {
+  if (XIntervals.Query(Address).Enclosed) {
+    CheckSharedWrite(Address);
+  } else if (!TrackExecutableMapping(Address)) {
     return {};
   }
   return QueryExecutableRangeLocked(Address);
 }
 
 FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRangeLocked(uint64_t Address) {
+  const auto Range = QueryWriteTrackedRangeLocked(Address);
+  auto Begin = Range.Base;
+  auto End = Range.Base + Range.Size;
+  const auto Clip = [&](const FEXCore::IntervalList<uint64_t>::Interval& Interval) {
+    Begin = std::max(Begin, Interval.Offset);
+    End = std::min(End, Interval.End);
+  };
+
+  // A compile asks about each page it decodes that isn't known yet, so the range ends where the known pages do
+  const auto Checked = SharedWriteCheckedIntervals.Query(Address);
+  if (Checked.Enclosed) {
+    Clip(Checked.Interval);
+  }
+
+  const auto Shared = SharedWriteIntervals.Query(Address);
+  if (Shared.Enclosed) {
+    Clip(Shared.Interval);
+    return {Begin, End - Begin, true, true};
+  }
+  // As for RWXIntervals, the range stops at the shared pages on both sides
+  const auto Next = std::ranges::upper_bound(SharedWriteIntervals, Address, {}, &FEXCore::IntervalList<uint64_t>::Interval::End);
+  if (Next != SharedWriteIntervals.begin()) {
+    Begin = std::max(Begin, std::prev(Next)->End);
+  }
+  if (Shared.Size) {
+    End = std::min(End, Address + Shared.Size);
+  }
+  return {Begin, End - Begin, Range.Writable, Range.ValidateCode};
+}
+
+FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryWriteTrackedRangeLocked(uint64_t Address) {
   const auto XResult = XIntervals.Query(Address);
   const auto RWXResult = RWXIntervals.Query(Address);
   if (RWXResult.Enclosed) {
@@ -994,11 +1151,14 @@ bool InvalidationTracker::ProtectRWXIntervalsLocked(uint64_t Address, uint64_t S
       if (ForWriteLocked) {
         ProtectPart(Address, ChunkEnd);
       } else {
-        // Validated pages stay writable, see ValidatedIntervals
+        // Validated pages stay writable, see ValidatedIntervals, and so do the pages of a view another mapping can write,
+        // see SharedWriteIntervals
         for (auto PartBase = Address; PartBase < ChunkEnd;) {
           const auto Validated = ValidatedIntervals.Query(PartBase);
-          const auto PartEnd = Validated.Size ? std::min<uint64_t>(ChunkEnd, PartBase + Validated.Size) : ChunkEnd;
-          if (!Validated.Enclosed) {
+          const auto Shared = SharedWriteIntervals.Query(PartBase);
+          auto PartEnd = Validated.Size ? std::min<uint64_t>(ChunkEnd, PartBase + Validated.Size) : ChunkEnd;
+          PartEnd = Shared.Size ? std::min<uint64_t>(PartEnd, PartBase + Shared.Size) : PartEnd;
+          if (!Validated.Enclosed && !Shared.Enclosed) {
             ProtectPart(PartBase, PartEnd);
           }
           PartBase = PartEnd;

@@ -158,6 +158,10 @@ struct FrontendThreadData {
   bool InUntrackedRead {};
   uint64_t UntrackedReadAddress {};
   uint64_t UntrackedReadSize {};
+  // The range of the thread's last write Wine notified, whose flush kernelbase's WriteProcessMemory makes next, see
+  // BTCpu64FlushInstructionCache
+  uint64_t LastNotifiedWriteAddress {};
+  uint64_t LastNotifiedWriteSize {};
 };
 
 namespace {
@@ -1443,6 +1447,10 @@ void __wine_notify_memory_write(void* Address, SIZE_T Size, BOOL After) {
   }
 
   auto* FrontendData = GetFrontendThreadData(ThreadState);
+  if (After) {
+    FrontendData->LastNotifiedWriteAddress = reinterpret_cast<uint64_t>(Address);
+    FrontendData->LastNotifiedWriteSize = static_cast<uint64_t>(Size);
+  }
   if (!After) {
     if (!InvalidationTracker->MayBeTrapped(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
       return;
@@ -1502,12 +1510,30 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 }
 
+// Wine calls this for a flush of this process's own, and in the cross-process work for one another process queued.
+// Only an own flush that isn't the one kernelbase's WriteProcessMemory makes after its write, of the range Wine just
+// notified, tells that the writer of a view flushes, see InvalidationTracker::HandleWriterFlush. A queued one can be
+// the flush of another process's WriteProcessMemory, which doesn't tell anything about the view's writer.
 void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  auto* Thread = GetCPUArea().ThreadState();
+  if (!InvalidationTracker || !Thread) {
     return;
   }
 
+  auto* Data = Thread->FrontendPtr ? GetFrontendThreadData(Thread) : nullptr;
+  bool WriterFlush = false;
+  if (Data) {
+    const bool OfNotifiedWrite =
+      Data->LastNotifiedWriteAddress == reinterpret_cast<uint64_t>(Address) && Data->LastNotifiedWriteSize == static_cast<uint64_t>(Size);
+    Data->LastNotifiedWriteAddress = 0;
+    Data->LastNotifiedWriteSize = 0;
+    WriterFlush = !Data->InCrossProcessWork && !OfNotifiedWrite;
+  }
+
   std::scoped_lock Lock(ThreadCreationMutex);
+  if (WriterFlush) {
+    InvalidationTracker->HandleWriterFlush(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+  }
   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 }
 

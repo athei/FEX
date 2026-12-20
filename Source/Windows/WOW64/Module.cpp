@@ -749,7 +749,9 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
     return false;
   }
 
-  // Since interrupts only happen at the start of blocks, the reconstructed state should be entirely accurate
+  // Interrupts only happen at the start of blocks and at backward branches, where the RIP entries give the instruction
+  // the state belongs to, so the reconstructed state is accurate. Nothing runs past the brk: this resumes at the
+  // dispatcher.
   ReconstructThreadState(Context);
   FlushThreadStateContext();
 

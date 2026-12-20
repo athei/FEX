@@ -250,9 +250,14 @@ DEF_OP(CondJump) {
 
   auto TrueTargetLabel = JumpTarget(Op->TrueBlock);
 
-  if (Op->FromNZCV) {
-    b_OrRestart(MapCC(Op->Cond), TrueTargetLabel);
-  } else {
+  // Branches to Label when the condition holds, or when it does not with Invert.
+  const auto EmitBranch = [&](auto* Label, bool Invert) {
+    if (Op->FromNZCV) {
+      const auto Cond = MapCC(Op->Cond);
+      b_OrRestart(Invert ? InvertCondition(Cond) : Cond, Label);
+      return;
+    }
+
     uint64_t Const;
     const bool isConst = IsInlineConstant(Op->Cmp2, &Const);
 
@@ -262,21 +267,36 @@ DEF_OP(CondJump) {
     LOGMAN_THROW_A_FMT(IsGPR(Op->Cmp1), "CondJump: Expected GPR");
     LOGMAN_THROW_A_FMT(isConst, "CondJump: Expected constant source");
 
-    if (Op->Cond == IR::CondClass::EQ) {
+    if (Op->Cond == IR::CondClass::EQ || Op->Cond == IR::CondClass::NEQ) {
       LOGMAN_THROW_A_FMT(Const == 0, "CondJump: Expected 0 source");
-      cbz_OrRestart(Size, Reg, TrueTargetLabel);
-    } else if (Op->Cond == IR::CondClass::NEQ) {
-      LOGMAN_THROW_A_FMT(Const == 0, "CondJump: Expected 0 source");
-      cbnz_OrRestart(Size, Reg, TrueTargetLabel);
-    } else if (Op->Cond == IR::CondClass::TSTZ) {
+      if ((Op->Cond == IR::CondClass::EQ) != Invert) {
+        cbz_OrRestart(Size, Reg, Label);
+      } else {
+        cbnz_OrRestart(Size, Reg, Label);
+      }
+    } else if (Op->Cond == IR::CondClass::TSTZ || Op->Cond == IR::CondClass::TSTNZ) {
       LOGMAN_THROW_A_FMT(Const < 64, "CondJump: Expected valid bit source");
-      tbz_OrRestart(Reg, Const, TrueTargetLabel);
-    } else if (Op->Cond == IR::CondClass::TSTNZ) {
-      LOGMAN_THROW_A_FMT(Const < 64, "CondJump: Expected valid bit source");
-      tbnz_OrRestart(Reg, Const, TrueTargetLabel);
+      if ((Op->Cond == IR::CondClass::TSTZ) != Invert) {
+        tbz_OrRestart(Reg, Const, Label);
+      } else {
+        tbnz_OrRestart(Reg, Const, Label);
+      }
     } else {
       LOGMAN_THROW_A_FMT(false, "CondJump expected simple condition");
     }
+  };
+
+  if (TrueTargetLabel->Backward.Location && HasSuspendInterruptCheck()) {
+    // A backward branch closes a loop, so it checks for a suspend as the
+    // unconditional ones in EmitJITCode do. Only the taken path checks: a REP
+    // CMPS or SCAS that stops at a mismatch leaves through the other one, and
+    // resuming it at its RIP would compare on.
+    ARMEmitter::ForwardLabel NotTaken;
+    EmitBranch(&NotTaken, true);
+    EmitBackEdge(TrueTargetLabel);
+    BindOrRestart(&NotTaken);
+  } else {
+    EmitBranch(TrueTargetLabel, false);
   }
 
   PendingTargetLabel = JumpTarget(Op->FalseBlock);

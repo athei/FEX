@@ -786,7 +786,11 @@ void Arm64JITCore::EmitTFCheck() {
   (void)Bind(&l_TFUnset);
 }
 
-void Arm64JITCore::EmitSuspendInterruptCheck() {
+#ifdef _WIN32
+static constexpr uint16_t SuspendMagic {0xCAFE};
+#endif
+
+void Arm64JITCore::EmitPendingInterruptFaultCheck() {
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
     // Trigger a fault if there are any pending interrupts
     // Used only for gdbserver at the moment
@@ -800,15 +804,39 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
       str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
     }
   }
+}
+
+void Arm64JITCore::EmitSuspendInterruptCheck() {
+  EmitPendingInterruptFaultCheck();
 
 #ifdef _WIN32
-  static constexpr uint16_t SuspendMagic {0xCAFE};
-
   ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
   ARMEmitter::ForwardLabel l_NoSuspend;
   (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
   brk(SuspendMagic);
   (void)Bind(&l_NoSuspend);
+#endif
+}
+
+bool Arm64JITCore::HasSuspendInterruptCheck() const {
+#ifdef _WIN32
+  return true;
+#else
+  return CTX->Config.NeedsPendingInterruptFaultCheck;
+#endif
+}
+
+void Arm64JITCore::EmitBackEdge(ARMEmitter::BiDirectionalLabel* Target) {
+  EmitPendingInterruptFaultCheck();
+
+#ifdef _WIN32
+  // The suspend handlers never return past the brk, so the check branches to
+  // Target itself instead of over the brk to a separate branch.
+  ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
+  cbz_OrRestart(ARMEmitter::Size::i32Bit, TMP2, Target);
+  brk(SuspendMagic);
+#else
+  b_OrRestart(Target);
 #endif
 }
 
@@ -980,9 +1008,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       // if there's a pending branch, and it is not fall-through
       if (PendingTargetLabel && PendingTargetLabel != Target) {
         if (PendingTargetLabel->Backward.Location) {
-          EmitSuspendInterruptCheck();
+          EmitBackEdge(PendingTargetLabel);
+        } else {
+          b_OrRestart(PendingTargetLabel);
         }
-        b_OrRestart(PendingTargetLabel);
         PendingTargetLabel = nullptr;
       }
 
@@ -1106,9 +1135,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       // can't fall through.
       if (PendingTargetLabel) {
         if (PendingTargetLabel->Backward.Location) {
-          EmitSuspendInterruptCheck();
+          EmitBackEdge(PendingTargetLabel);
+        } else {
+          b_OrRestart(PendingTargetLabel);
         }
-        b_OrRestart(PendingTargetLabel);
         PendingTargetLabel = nullptr;
       }
       if (PendingCallReturnTargetLabel) {
@@ -1133,8 +1163,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       // The labels are local to this block. A pending jump to one of them
       // can't fall through to the next block anyway.
       if (PendingTargetLabel >= &CopyStart[0] && PendingTargetLabel <= &CopyStart[3]) {
-        EmitSuspendInterruptCheck();
-        b_OrRestart(PendingTargetLabel);
+        EmitBackEdge(PendingTargetLabel);
         PendingTargetLabel = nullptr;
       }
       X87PCCopyStart = nullptr;
@@ -1147,9 +1176,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   // Make sure last branch is generated. It certainly can't be eliminated here.
   if (PendingTargetLabel) {
     if (PendingTargetLabel->Backward.Location) {
-      EmitSuspendInterruptCheck();
+      EmitBackEdge(PendingTargetLabel);
+    } else {
+      b_OrRestart(PendingTargetLabel);
     }
-    b_OrRestart(PendingTargetLabel);
   }
   PendingTargetLabel = nullptr;
 

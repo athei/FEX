@@ -868,13 +868,42 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
   auto TrueBlock = JumpTargets.find(Target);
   auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
 
+  if (TrueBlock != JumpTargets.end()) {
+    // A backward branch checks for a suspend, which resumes at the RIP of the
+    // last GuestOpcode before the check. Here that would run the LOOP again
+    // with RCX already decremented, so the branch back goes through a block
+    // that gives the target's RIP first. That block follows this one, and the
+    // CondJump leaves the loop instead, so a loop takes one branch.
+    auto CurrentBlock = GetCurrentBlock();
+    auto CondJump_ = CondJump(CondReg, CondClass::EQ);
+
+    if (FalseBlock != JumpTargets.end()) {
+      SetTrueJumpTarget(CondJump_, FalseBlock->second.BlockEntry);
+    } else {
+      auto JumpTarget = CreateNewCodeBlockAtEnd();
+      SetTrueJumpTarget(CondJump_, JumpTarget);
+      SetCurrentCodeBlock(JumpTarget);
+      StartNewBlock();
+
+      // Leave block & store the new RIP
+      ExitRelocatedPC(Op);
+    }
+
+    auto JumpTarget = CreateNewCodeBlockAfter(CurrentBlock);
+    SetFalseJumpTarget(CondJump_, JumpTarget);
+    SetCurrentCodeBlock(JumpTarget);
+    StartNewBlock();
+
+    _GuestOpcode(Target - Entry);
+    Jump(TrueBlock->second.BlockEntry);
+    return;
+  }
+
   {
     auto CondJump_ = CondJump(CondReg);
 
     // Taking branch block
-    if (TrueBlock != JumpTargets.end()) {
-      SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
-    } else {
+    {
       // Make sure to start a new block after ending this one
       auto JumpTarget = CreateNewCodeBlockAtEnd();
       SetTrueJumpTarget(CondJump_, JumpTarget);

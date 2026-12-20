@@ -1213,7 +1213,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     return false;
   }
 
-  // The JIT (in CompileBlock) emits code to check the suspend doorbell at the start of every block, and run the following instruction if it is set:
+  // The JIT (in CompileBlock) emits code to check the suspend doorbell at the start of every block and at every backward branch, and run
+  // the following instruction if it is set. Nothing runs past it: the context is replaced below.
   static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
   if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && *reinterpret_cast<uint32_t*>(NativeContext->Pc) == SuspendTrapMagic) {
     Exception::ReconstructThreadState(Thread, *NativeContext);

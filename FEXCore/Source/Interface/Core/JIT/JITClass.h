@@ -731,7 +731,13 @@ private:
   void EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Register Remainder, ARMEmitter::Register Upper, ARMEmitter::Register Lower,
                   ARMEmitter::Register Divisor);
 
+  void EmitPendingInterruptFaultCheck();
   void EmitSuspendInterruptCheck();
+  // Whether EmitSuspendInterruptCheck emits any code, and EmitBackEdge more than
+  // a branch.
+  bool HasSuspendInterruptCheck() const;
+  // Branches to Target, which is backward, after the suspend check.
+  void EmitBackEdge(ARMEmitter::BiDirectionalLabel* Target);
 
   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
 

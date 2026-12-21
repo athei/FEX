@@ -419,6 +419,7 @@ public:
     for (auto& CodeBlock : CodeBlocks) {
       CodeBlock = CodeBlock->Wrapped(rhs.DualListData.ListBegin()).GetNode(DualListData.ListBegin());
     }
+    LastAppendedBlock = nullptr;
   }
 
   void SetWriteCursor(Ref Node) {
@@ -542,6 +543,8 @@ protected:
 
   Ref InvalidNode {};
   Ref CurrentCodeBlock {};
+  // The block CreateNewCodeBlockAtEnd appended last, nullptr before its first call.
+  Ref LastAppendedBlock {};
   fextl::vector<Ref> CodeBlocks;
   uint64_t Entry {};
   bool SupportsTSOImm9 {};

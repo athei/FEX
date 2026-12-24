@@ -1120,7 +1120,9 @@ bool InvalidationTracker::ProtectRWXIntervalsLocked(uint64_t Address, uint64_t S
           return NT_SUCCESS(NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, Prot, &TmpProt));
         };
         if (!ForWriteLocked) {
-          ProtectWith(GetTrapProt(ProtectBase));
+          // A read into the page or another write of Wine's unix side takes no fault here, so Wine lets it through and
+          // queues it as cross-process work. A Wine without the flag ignores it.
+          ProtectWith(GetTrapProt(ProtectBase) | PAGE_WINE_TRAP_WRITES);
           return;
         }
         // Wine refuses the writable protections on a copy-on-write view of a section, see HandleRWXAccessViolation

@@ -331,18 +331,38 @@ private:
   bool Entered;
 };
 
+// Set while a thread processes the cross-process work, with ThreadCreationMutex held. Wine takes all items off the list before
+// it passes the first one on, so an empty list alone doesn't tell that the code they are about is gone.
+UINT CrossProcessWorkRunning {};
+
 // Wine's wow64 queues the memory notifications and instruction cache flushes that other processes make for this one,
 // and a thread of this one processes them at its next syscall or compile. The two notifications around a syscall become
 // two items there, which different threads can process, and when the queue is full Wine drops the work and has FEX flush
 // all code instead, see BTCpuFlushInstructionCacheHeavy. Holding ThreadCreationMutex from the first to the second, as
 // around a syscall of this process, could keep it held for long or for good, and orders nothing, as the other process
 // makes its syscall without waiting for this one. So for queued items the first notification does nothing, and the
-// second one takes the mutex only for its own work.
+// mutex is only held while this thread processes what is on the list, which waits for nobody.
+//
+// Called on the ways into the JIT, which can be hot. Code that another process or the unix side wrote is dropped before
+// anything runs that waited for the write.
 void ProcessCrossProcessWork() {
+  auto* List = reinterpret_cast<CROSS_PROCESS_WORK_LIST*>(GetTLS().Wow64Info().CrossProcessWorkList);
+  if (!List || (!std::atomic_ref(List->WorkList.First).load(std::memory_order_acquire) &&
+                !std::atomic_ref(CrossProcessWorkRunning).load(std::memory_order_acquire))) {
+    return;
+  }
+
   auto* Data = GetFrontendThreadData(GetTLS().ThreadState());
   const bool Prev = Data->InCrossProcessWork;
   Data->InCrossProcessWork = true;
-  Wow64ProcessPendingCrossProcessItems();
+  // Set before Wine empties the list, so whoever finds the list empty because of that finds this set, or the work done.
+  // It then comes here too and waits for the mutex. A value left behind only costs the next one that way.
+  {
+    std::scoped_lock Lock(ThreadCreationMutex);
+    std::atomic_ref(CrossProcessWorkRunning).store(1);
+    Wow64ProcessPendingCrossProcessItems();
+    std::atomic_ref(CrossProcessWorkRunning).store(0, std::memory_order_release);
+  }
   Data->InCrossProcessWork = Prev;
 }
 
@@ -360,7 +380,6 @@ bool NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc
   auto* Data = GetCurrentFrontendThreadData();
   if (Data && Data->InCrossProcessWork) {
     if (After) {
-      std::scoped_lock Lock(ThreadCreationMutex);
       Work(false, true);
     }
     return false;
@@ -886,6 +905,7 @@ public:
       FEX::Windows::HardwareTSO::EnsureOff(Frame);
       ReturnRAX = static_cast<uint32_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
       Context::LockJITContext();
+      ProcessCrossProcessWork();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
     } else if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::Syscall))) {
       const uint32_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];
@@ -905,6 +925,7 @@ public:
       FEX::Windows::HardwareTSO::EnsureOff(Frame);
       ReturnRAX = static_cast<uint32_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
       Context::LockJITContext();
+      ProcessCrossProcessWork();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
     }
   }
@@ -1375,6 +1396,7 @@ extern "C" void BTCpuSimulateImpl(CONTEXT* entry_context) {
   TLS.CachedCallRetSp() = TLS.ThreadState()->CurrentFrame->State.callret_sp;
 
   Context::LockJITContext();
+  ProcessCrossProcessWork();
   CTX->ExecuteThread(TLS.ThreadState());
   Context::UnlockJITContext();
 }

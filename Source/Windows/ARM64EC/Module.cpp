@@ -107,6 +107,13 @@ extern void* TSOUnixCallDispatcher;
 void* TSOOrigSyscallDispatcher;
 void* TSOOrigUnixCallDispatcher;
 
+// The first word of the list Wine queues the cross-process work on, 0 when it is empty, see Module.S
+static UINT NoCrossProcessWork {};
+UINT* CrossProcessWorkFirst {&NoCrossProcessWork};
+// Set while a thread processes the cross-process work, with ThreadCreationMutex held. Wine takes all items off the list before
+// it passes the first one on, so an empty list alone doesn't tell that the code they are about is gone.
+UINT CrossProcessWorkRunning {};
+
 [[noreturn]]
 void JumpSetStack(uintptr_t PC, uintptr_t SP);
 }
@@ -249,19 +256,32 @@ FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Th
 // and has FEX flush all code instead, see FlushInstructionCacheHeavy. Holding ThreadCreationMutex from the first to the
 // second, as around a syscall of this process, could keep it held for long or for good, and orders nothing, as the
 // other process makes its syscall without waiting for this one. So for queued items the first notification does
-// nothing, and the second one takes the mutex only for its own work.
+// nothing, and the mutex is only held while this thread processes what is on the list, which waits for nobody.
 // The work runs in the syscall callback state, as Wine runs the hooks for this process's own syscalls. There Wine's
 // wrappers don't call the hooks for the memory syscalls that FEX makes itself, such as rpmalloc committing memory while
 // InvalidationTracker holds its lock, which would otherwise wait for that lock again in the same thread. Every caller
 // runs with InSimulation set, so suspends stay as cooperative as they were.
 void ProcessCrossProcessWork() {
+  // As at enter_jit in Module.S
+  if (!std::atomic_ref(*CrossProcessWorkFirst).load(std::memory_order_acquire) &&
+      !std::atomic_ref(CrossProcessWorkRunning).load(std::memory_order_acquire)) {
+    return;
+  }
+
   auto* Area = GetCPUArea().Area;
   auto* Data = GetFrontendThreadData(GetCPUArea().ThreadState());
   const bool PrevWork = Data->InCrossProcessWork;
   const auto PrevCallback = Area->InSyscallCallback;
   Data->InCrossProcessWork = true;
   Area->InSyscallCallback = 1;
-  ProcessPendingCrossProcessEmulatorWork();
+  // Set before Wine empties the list, so whoever finds the list empty because of that finds this set, or the work done.
+  // It then comes here too and waits for the mutex. A value left behind only costs the next one that way.
+  {
+    std::scoped_lock Lock(ThreadCreationMutex);
+    std::atomic_ref(CrossProcessWorkRunning).store(1);
+    ProcessPendingCrossProcessEmulatorWork();
+    std::atomic_ref(CrossProcessWorkRunning).store(0, std::memory_order_release);
+  }
   Area->InSyscallCallback = PrevCallback;
   Data->InCrossProcessWork = PrevWork;
 }
@@ -280,7 +300,6 @@ bool NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc
   auto* Data = Thread->FrontendPtr ? GetFrontendThreadData(Thread) : nullptr;
   if (Data && Data->InCrossProcessWork) {
     if (After) {
-      std::scoped_lock Lock(ThreadCreationMutex);
       Work(false, true);
     }
     return false;
@@ -959,6 +978,11 @@ public:
   }
 };
 } // namespace Exception
+
+// Called by Module.S on the way into the JIT when work is queued
+extern "C" void ProcessQueuedWork() {
+  ProcessCrossProcessWork();
+}
 
 extern "C" void SyncThreadContext(CONTEXT* Context) {
   ProcessCrossProcessWork();
@@ -1695,6 +1719,11 @@ NTSTATUS ThreadInit() {
   Exception::LoadStateFromECContext(Thread, CPUArea.ContextAmd64().AMD64_Context, false);
 
   Thread->FrontendPtr = new FrontendThreadData();
+
+  // Wine creates the list after ProcessInit, before the first ThreadInit
+  if (const auto* Info = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->ChpeV2ProcessInfo; Info && Info->CrossProcessWorkList) {
+    CrossProcessWorkFirst = &Info->CrossProcessWorkList->WorkList.First;
+  }
 
   {
     auto ThreadTID = GetCurrentThreadId();

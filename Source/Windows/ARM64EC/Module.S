@@ -64,6 +64,55 @@ check_target_ec:
   tbnz x16, #0, ExitFunctionEC
   b enter_jit
 
+  // The work runs on the emulator stack, which holds nothing while the thread is outside of the JIT, as in
+  // BeginSimulation. It may change every register an ARM64 function may, so all that can hold x64 state are saved. The
+  // full vector registers are, as x64 code expects all of xmm6-xmm15 back.
+enter_jit_process_work:
+  ldr x16, [x17, #0x8] // ChpeV2CpuAreaInfo->EmulatorStackBase
+  sub x16, x16, #0x190
+  mov x17, sp
+  mov sp, x16
+  stp x0, x1, [sp, #0x00]
+  stp x2, x3, [sp, #0x10]
+  stp x4, x5, [sp, #0x20]
+  stp x6, x7, [sp, #0x30]
+  stp x8, x9, [sp, #0x40]
+  stp x10, x11, [sp, #0x50]
+  stp x12, x15, [sp, #0x60]
+  mrs x0, nzcv
+  stp x30, x0, [sp, #0x70]
+  str x17, [sp, #0x80] // Original stack pointer
+  stp q0, q1, [sp, #0x90]
+  stp q2, q3, [sp, #0xb0]
+  stp q4, q5, [sp, #0xd0]
+  stp q6, q7, [sp, #0xf0]
+  stp q8, q9, [sp, #0x110]
+  stp q10, q11, [sp, #0x130]
+  stp q12, q13, [sp, #0x150]
+  stp q14, q15, [sp, #0x170]
+  bl "#ProcessQueuedWork"
+  ldp q0, q1, [sp, #0x90]
+  ldp q2, q3, [sp, #0xb0]
+  ldp q4, q5, [sp, #0xd0]
+  ldp q6, q7, [sp, #0xf0]
+  ldp q8, q9, [sp, #0x110]
+  ldp q10, q11, [sp, #0x130]
+  ldp q12, q13, [sp, #0x150]
+  ldp q14, q15, [sp, #0x170]
+  ldp x30, x0, [sp, #0x70]
+  msr nzcv, x0
+  ldp x0, x1, [sp, #0x00]
+  ldp x2, x3, [sp, #0x10]
+  ldp x4, x5, [sp, #0x20]
+  ldp x6, x7, [sp, #0x30]
+  ldp x8, x9, [sp, #0x40]
+  ldp x10, x11, [sp, #0x50]
+  ldp x12, x15, [sp, #0x60]
+  ldr x16, [sp, #0x80]
+  mov sp, x16
+  ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  b enter_jit_check_tso
+
   // __os_arm64x_dispatch_call_no_redirect in ARM64EC docs
   // Expects target code address in x9, and to be called using a 'blr x16' instruction.
 .globl ExitToX64
@@ -74,6 +123,19 @@ enter_jit:
   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   mov w16, #1
   strb w16, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+  // Every return from a syscall to x64 code comes through here. Code that another process or the unix side wrote is
+  // dropped before anything runs that waited for the write.
+  adrp x16, CrossProcessWorkFirst
+  ldr x16, [x16, #:lo12:CrossProcessWorkFirst]
+  ldar w16, [x16]
+  cbnz w16, enter_jit_process_work
+  // The list is also empty while another thread still processes what was on it
+  adrp x16, CrossProcessWorkRunning
+  add x16, x16, #:lo12:CrossProcessWorkRunning
+  ldar w16, [x16]
+  cbnz w16, enter_jit_process_work
+
+enter_jit_check_tso:
   ldr x16, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
   ldr w16, [x16, #0x4] // CpuStateFrame::HardwareTSOState
   cbz w16, enter_jit_tso_on // Off: switch the thread to hardware TSO before running JIT code

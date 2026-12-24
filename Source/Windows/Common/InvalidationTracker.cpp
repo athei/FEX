@@ -509,13 +509,14 @@ void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size)
   ProtectRWXIntervalsInternal(Address, Size, false);
 }
 
-bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc, uint64_t FaultAddress) {
-  const auto [NeedsInvalidate, UntrapProt] = [&](uint64_t Address) -> std::pair<bool, ULONG> {
+bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc, uint64_t FaultAddress,
+                                                   FaultRetry* LastRetry) {
+  const auto [NeedsInvalidate, UntrapProt, Generation] = [&](uint64_t Address) -> std::tuple<bool, ULONG, uint64_t> {
     std::shared_lock Lock(IntervalsLock);
     if (!RWXIntervals.Query(Address).Enclosed) {
-      return {false, 0};
+      return {false, 0, RWXRemovalGeneration};
     }
-    return {true, GetUntrapProt(Address)};
+    return {true, GetUntrapProt(Address), 0};
   }(FaultAddress);
 
   if (NeedsInvalidate) {
@@ -559,7 +560,24 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
     DetectMonoBackpatcherBlock(Thread, HostPc);
     return true;
   }
-  return false;
+
+  // The store may have hit the trap of a page that another thread has since given a protection without execute, which
+  // took the page out of the intervals. If the page is writable now, the store runs again. It does so once per page and
+  // generation: a page is only trapped again in the intervals, so if no range left them since, the trap wasn't the cause.
+  if (!Generation || !LastRetry) {
+    return false;
+  }
+  const FaultRetry Retry {FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, Generation};
+  if (*LastRetry == Retry) {
+    return false;
+  }
+  MEMORY_BASIC_INFORMATION Info;
+  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(FaultAddress), MemoryBasicInformation, &Info, sizeof(Info), nullptr) ||
+      Info.State != MEM_COMMIT || !ProtIsWritable(Info.Protect) || (Info.Protect & PAGE_GUARD)) {
+    return false;
+  }
+  *LastRetry = Retry;
+  return true;
 }
 
 bool InvalidationTracker::BeginUntrackedWrite(uint64_t Address, uint64_t Size) {
@@ -747,6 +765,7 @@ void InvalidationTracker::ForgetFetchFaultPages(uint64_t Begin, uint64_t End) {
 }
 
 void InvalidationTracker::ForgetValidatedPages(FEXCore::IntervalList<uint64_t>::Interval Range) {
+  ++RWXRemovalGeneration;
   ValidatedIntervals.Remove(Range);
   WriteFaults.erase(WriteFaults.lower_bound(Range.Offset & FEXCore::Utils::FEX_PAGE_MASK), WriteFaults.lower_bound(Range.End));
 }
@@ -779,7 +798,7 @@ bool InvalidationTracker::CountWriteFault(uint64_t Address) {
   return ++History.Repeats >= ValidateRepeats;
 }
 
-InvalidationTracker::FetchFault InvalidationTracker::HandleFetchFault(uint64_t Address, FetchRetry& LastRetry) {
+InvalidationTracker::FetchFault InvalidationTracker::HandleFetchFault(uint64_t Address, FaultRetry& LastRetry) {
   const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
 
   MEMORY_BASIC_INFORMATION Info;
@@ -825,7 +844,7 @@ InvalidationTracker::FetchFault InvalidationTracker::HandleFetchFault(uint64_t A
     return FetchFault::Raise;
   }
 
-  const FetchRetry Retry {Address, Generation};
+  const FaultRetry Retry {Address, Generation};
   if (LastRetry == Retry) {
     return FetchFault::Raise;
   }

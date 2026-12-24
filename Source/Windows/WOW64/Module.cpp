@@ -125,7 +125,8 @@ struct FrontendThreadData {
   bool NotifyEnteredSyscallCallback {};
   // Set from the first to the second notification around a syscall that takes code away, see NotifyAroundSyscall
   bool HoldsCodeLock {};
-  FEX::Windows::InvalidationTracker::FetchRetry LastFetchRetry {};
+  FEX::Windows::InvalidationTracker::FaultRetry LastFetchRetry {};
+  FEX::Windows::InvalidationTracker::FaultRetry LastWriteRetry {};
   // The untracked write of an NtWriteVirtualMemory in progress, see __wine_notify_memory_write
   bool InUntrackedWrite {};
   uint64_t UntrackedWriteAddress {};
@@ -1448,7 +1449,8 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
 
     std::scoped_lock Lock(ThreadCreationMutex);
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
-    if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress)) {
+    auto* FrontendData = GetFrontendThreadData(Thread);
+    if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress, FrontendData ? &FrontendData->LastWriteRetry : nullptr)) {
       if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
           CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
         Context::ReconstructThreadState(Context);

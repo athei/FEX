@@ -2,6 +2,7 @@
 
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Context/Context.h"
+#include "Utils/SplitLockMutex.h"
 #include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/SpinWaitLock.h>
 
@@ -402,9 +403,9 @@ static __uint128_t DoLoad128(uint64_t Addr) {
 }
 
 static bool RunCASPAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg1, uint32_t DesiredReg2, uint32_t ExpectedReg1,
-                      uint32_t ExpectedReg2, uint32_t AddressReg, uint32_t* StrictSplitLockMutex) {
+                      uint32_t ExpectedReg2, uint32_t AddressReg, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
 
-  std::optional<FEXCore::Utils::SpinWaitLock::UniqueSpinMutex<uint32_t>> Lock {};
+  std::optional<FEXCore::Utils::ScopedSplitLock> Lock {};
   if (Size == 0) {
     // 32bit
     uint64_t Addr = GPRs[AddressReg];
@@ -581,7 +582,7 @@ static bool RunCASPAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg1, uint3
   return false;
 }
 
-static bool HandleCASPAL(uint32_t Instr, uint64_t* GPRs, uint32_t* StrictSplitLockMutex) {
+static bool HandleCASPAL(uint32_t Instr, uint64_t* GPRs, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   uint32_t Size = (Instr >> 30) & 1;
 
   uint32_t DesiredReg1 = Instr & 0b11111;
@@ -593,7 +594,8 @@ static bool HandleCASPAL(uint32_t Instr, uint64_t* GPRs, uint32_t* StrictSplitLo
   return RunCASPAL(GPRs, Size, DesiredReg1, DesiredReg2, ExpectedReg1, ExpectedReg2, AddressReg, StrictSplitLockMutex);
 }
 
-static uint64_t HandleCASPAL_ARMv8(uint32_t Instr, uintptr_t ProgramCounter, uint64_t* GPRs, uint32_t* StrictSplitLockMutex) {
+static uint64_t HandleCASPAL_ARMv8(uint32_t Instr, uintptr_t ProgramCounter, uint64_t* GPRs,
+                                   FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   // caspair
   // [1] ldaxp(TMP2.W(), TMP3.W(), MemOperand(MemSrc)); <-- DataReg & AddrReg
   // [2] cmp(TMP2.W(), Expected.first.W()); <-- ExpectedReg1
@@ -685,8 +687,8 @@ using CASDesiredFn = T (*)(T Src, T Desired);
 
 template<bool Retry>
 static uint16_t DoCAS16(uint16_t DesiredSrc, uint16_t ExpectedSrc, uint64_t Addr, CASExpectedFn<uint16_t> ExpectedFunction,
-                        CASDesiredFn<uint16_t> DesiredFunction, uint32_t* StrictSplitLockMutex) {
-  std::optional<FEXCore::Utils::SpinWaitLock::UniqueSpinMutex<uint32_t>> Lock {};
+                        CASDesiredFn<uint16_t> DesiredFunction, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
+  std::optional<FEXCore::Utils::ScopedSplitLock> Lock {};
 
   if ((Addr & 63) == 63) {
     FEXCORE_TELEMETRY_SET(TYPE_HAS_SPLIT_LOCKS, 1);
@@ -945,8 +947,8 @@ static uint16_t DoCAS16(uint16_t DesiredSrc, uint16_t ExpectedSrc, uint64_t Addr
 
 template<bool Retry>
 static uint32_t DoCAS32(uint32_t DesiredSrc, uint32_t ExpectedSrc, uint64_t Addr, CASExpectedFn<uint32_t> ExpectedFunction,
-                        CASDesiredFn<uint32_t> DesiredFunction, uint32_t* StrictSplitLockMutex) {
-  std::optional<FEXCore::Utils::SpinWaitLock::UniqueSpinMutex<uint32_t>> Lock {};
+                        CASDesiredFn<uint32_t> DesiredFunction, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
+  std::optional<FEXCore::Utils::ScopedSplitLock> Lock {};
 
   if ((Addr & 63) > 60) {
     FEXCORE_TELEMETRY_SET(TYPE_HAS_SPLIT_LOCKS, 1);
@@ -1160,8 +1162,8 @@ static uint32_t DoCAS32(uint32_t DesiredSrc, uint32_t ExpectedSrc, uint64_t Addr
 
 template<bool Retry>
 static uint64_t DoCAS64(uint64_t DesiredSrc, uint64_t ExpectedSrc, uint64_t Addr, CASExpectedFn<uint64_t> ExpectedFunction,
-                        CASDesiredFn<uint64_t> DesiredFunction, uint32_t* StrictSplitLockMutex) {
-  std::optional<FEXCore::Utils::SpinWaitLock::UniqueSpinMutex<uint32_t>> Lock {};
+                        CASDesiredFn<uint64_t> DesiredFunction, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
+  std::optional<FEXCore::Utils::ScopedSplitLock> Lock {};
 
   if ((Addr & 63) > 56) {
     FEXCORE_TELEMETRY_SET(TYPE_HAS_SPLIT_LOCKS, 1);
@@ -1308,7 +1310,8 @@ static uint64_t DoCAS64(uint64_t DesiredSrc, uint64_t ExpectedSrc, uint64_t Addr
   }
 }
 
-static std::optional<uint64_t> DoCAS(uint32_t Size, uint64_t Desired, uint64_t Expected, uint64_t Addr, uint32_t* StrictSplitLockMutex) {
+static std::optional<uint64_t> DoCAS(uint32_t Size, uint64_t Desired, uint64_t Expected, uint64_t Addr,
+                                     FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   // Cross-cacheline CAS doesn't work on ARM
   // It isn't even guaranteed to work on x86
   // Intel will do a "split lock" which locks the full bus
@@ -1363,7 +1366,8 @@ static std::optional<uint64_t> DoCAS(uint32_t Size, uint64_t Desired, uint64_t E
   return std::nullopt;
 }
 
-static bool RunCASAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg, uint32_t ExpectedReg, uint32_t AddressReg, uint32_t* StrictSplitLockMutex) {
+static bool RunCASAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg, uint32_t ExpectedReg, uint32_t AddressReg,
+                     FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   uint64_t Desired = DesiredReg == 31 ? 0 : GPRs[DesiredReg];
   uint64_t Expected = ExpectedReg == 31 ? 0 : GPRs[ExpectedReg];
   std::optional<uint64_t> Res = DoCAS(Size, Desired, Expected, GPRs[AddressReg], StrictSplitLockMutex);
@@ -1379,7 +1383,7 @@ static bool RunCASAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg, uint32_
   return true;
 }
 
-static bool HandleCASAL(uint64_t* GPRs, uint32_t Instr, uint32_t* StrictSplitLockMutex) {
+static bool HandleCASAL(uint64_t* GPRs, uint32_t Instr, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   uint32_t Size = 1 << (Instr >> 30);
 
   uint32_t DesiredReg = Instr & 0b11111;
@@ -1388,7 +1392,7 @@ static bool HandleCASAL(uint64_t* GPRs, uint32_t Instr, uint32_t* StrictSplitLoc
   return RunCASAL(GPRs, Size, DesiredReg, ExpectedReg, AddressReg, StrictSplitLockMutex);
 }
 
-static bool HandleAtomicMemOp(uint32_t Instr, uint64_t* GPRs, uint32_t* StrictSplitLockMutex) {
+static bool HandleAtomicMemOp(uint32_t Instr, uint64_t* GPRs, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   uint32_t Size = 1 << (Instr >> 30);
   uint32_t ResultReg = Instr & 0b11111;
   uint32_t SourceReg = (Instr >> 16) & 0b11111;
@@ -1579,7 +1583,7 @@ static bool HandleAtomicLoad(uint32_t Instr, uint64_t* GPRs, int64_t Offset, Cor
   return true;
 }
 
-static bool HandleAtomicStore(uint32_t Instr, uint64_t* GPRs, int64_t Offset, uint32_t* StrictSplitLockMutex) {
+static bool HandleAtomicStore(uint32_t Instr, uint64_t* GPRs, int64_t Offset, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   uint32_t Size = 1 << (Instr >> 30);
 
   uint32_t DataReg = Instr & 0x1F;
@@ -1640,7 +1644,7 @@ static bool HandleAtomicStore(uint32_t Instr, uint64_t* GPRs, int64_t Offset, ui
   return false;
 }
 
-static uint64_t HandleCAS_NoAtomics(uintptr_t ProgramCounter, uint64_t* GPRs, uint32_t* StrictSplitLockMutex) {
+static uint64_t HandleCAS_NoAtomics(uintptr_t ProgramCounter, uint64_t* GPRs, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   // ARMv8.0 CAS
   // [1] ldaxrb(TMP2.W(), MemOperand(MemSrc))
   // [2] cmp (TMP2.W(), Expected.W())
@@ -1683,7 +1687,8 @@ static uint64_t HandleCAS_NoAtomics(uintptr_t ProgramCounter, uint64_t* GPRs, ui
   }
 }
 
-static uint64_t HandleAtomicLoadstoreExclusive(uintptr_t ProgramCounter, uint64_t* GPRs, uint32_t* StrictSplitLockMutex) {
+static uint64_t HandleAtomicLoadstoreExclusive(uintptr_t ProgramCounter, uint64_t* GPRs,
+                                               FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   uint32_t* PC = (uint32_t*)ProgramCounter;
   uint32_t Instr = PC[0];
 
@@ -1963,7 +1968,7 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   uint32_t DataReg = Instr & 0x1F;
 
   auto CTX = static_cast<Context::ContextImpl*>(Thread->CTX);
-  uint32_t* StrictSplitLockMutex {CTX->Config.StrictInProcessSplitLocks ? &CTX->StrictSplitLockMutex : nullptr};
+  FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex {CTX->Config.StrictInProcessSplitLocks ? &CTX->StrictSplitLockMutex : nullptr};
 
   if (!IsJIT) [[unlikely]] {
     if ((Instr & ArchHelpers::Arm64::CASPAL_MASK) == ArchHelpers::Arm64::CASPAL_INST) { // CASPAL

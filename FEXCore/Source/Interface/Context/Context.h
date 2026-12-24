@@ -6,6 +6,7 @@
 #include "Interface/Core/CPUID.h"
 #include "Interface/Core/DiskCache.h"
 #include "Interface/Core/SharedCodeBufferManager.h"
+#include "Utils/SplitLockMutex.h"
 #include <Interface/IR/IntrusiveIRList.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -208,6 +209,9 @@ public:
   }
   void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) override;
   void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) override;
+  void AbandonSplitLock() override {
+    StrictSplitLockMutex.Abandon();
+  }
   void SetThunkHandler(FEXCore::ThunkHandler* Handler) override;
 
   void SetCPUIDHostFeatures(const FEXCore::CPUID::ARMFeatureRegisters& FeatureRegs) override;
@@ -392,7 +396,7 @@ public:
 
   FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex {};
 
-  uint32_t StrictSplitLockMutex {};
+  FEXCore::Utils::SplitLockMutex StrictSplitLockMutex {};
 
   FEXCore::HostFeatures HostFeatures;
   // CPUID depends on HostFeatures so needs to be initialized after that.

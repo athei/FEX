@@ -43,6 +43,17 @@ public:
 
   virtual void PreCompile() {}
 
+  // For the split lock, see SplitLockMutex. The ID of the current thread, larger than 1, or 0 if TakeFromEndedThread
+  // can't tell anything about the threads.
+  virtual uint32_t GetThreadID() {
+    return 0;
+  }
+  // Called in the handler of an unaligned atomic, so it can't take FEX locks
+  // Replaces Holder in Word with Owner if Holder is the ID of a thread that has ended. Returns whether it did.
+  virtual bool TakeFromEndedThread(uint32_t* Word, uint32_t Holder, uint32_t Owner) {
+    return false;
+  }
+
   virtual SourcecodeResolver* GetSourcecodeResolver() {
     return nullptr;
   }

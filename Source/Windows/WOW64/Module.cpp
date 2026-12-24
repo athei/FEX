@@ -972,6 +972,14 @@ public:
   void PreCompile() override {
     ProcessCrossProcessWork();
   }
+
+  uint32_t GetThreadID() override {
+    return GetCurrentThreadId();
+  }
+
+  bool TakeFromEndedThread(uint32_t* Word, uint32_t Holder, uint32_t Owner) override {
+    return FEX::Windows::TakeFromEndedThread(Word, Holder, Owner);
+  }
 };
 
 void BTCpuProcessInit() {
@@ -1152,6 +1160,8 @@ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
 static void InitThreadLocked() {
   static constexpr size_t DefaultWow64CS {4};
   FEX::Windows::InitCRTThread();
+  // An ended thread with this one's ID can have left the lock behind
+  CTX->AbandonSplitLock();
   auto* Thread = CTX->CreateThread();
 
   // Default segment setup.
@@ -1472,6 +1482,8 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   }
 
   if (!IsAddressInJit(Context->Pc)) {
+    // A fault in the emulation of a split lock comes here too, and the guest doesn't have to come back to it
+    CTX->AbandonSplitLock();
     return false;
   }
 

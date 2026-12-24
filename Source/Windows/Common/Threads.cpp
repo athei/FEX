@@ -8,6 +8,7 @@
 
 #include <atomic>
 
+#include <ntstatus.h>
 #include <winternl.h>
 #include <windows.h>
 
@@ -255,5 +256,32 @@ fextl::vector<HANDLE> SuspendThreadsForTermination(const fextl::vector<HANDLE>& 
     (void)Request.release();
   }
   return SuspendedThreads;
+}
+
+bool TakeFromEndedThread(uint32_t* Word, uint32_t Holder, uint32_t Owner) {
+  const auto Take = [&] {
+    return std::atomic_ref<uint32_t> {*Word}.compare_exchange_strong(Holder, Owner);
+  };
+
+  OBJECT_ATTRIBUTES Attributes {.Length = sizeof(Attributes)};
+  CLIENT_ID ClientID {.UniqueThread = ULongToHandle(Holder)};
+  HANDLE Handle {};
+  if (const NTSTATUS Err = NtOpenThread(&Handle, THREAD_QUERY_INFORMATION, &Attributes, &ClientID); Err) {
+    return Err == STATUS_INVALID_CID && Take();
+  }
+
+  // This handle keeps the ID of a thread that has ended from being used again until after the exchange. Without one, as above,
+  // a new thread could have the ID, and the lock, by then. The exit status is no test, it can be STATUS_PENDING.
+  ScopedHandle Thread {Handle};
+  ULONG Terminated {};
+  constexpr auto ThreadIsTerminated = static_cast<THREADINFOCLASS>(20);
+  if (!NtQueryInformationThread(*Thread, ThreadIsTerminated, &Terminated, sizeof(Terminated), nullptr) && Terminated) {
+    return Take();
+  }
+
+  // Another process can have the ID by now
+  THREAD_BASIC_INFORMATION Info;
+  return !NtQueryInformationThread(*Thread, ThreadBasicInformation, &Info, sizeof(Info), nullptr) &&
+         reinterpret_cast<uint64_t>(Info.ClientId.UniqueProcess) != GetCurrentProcessId() && Take();
 }
 } // namespace FEX::Windows

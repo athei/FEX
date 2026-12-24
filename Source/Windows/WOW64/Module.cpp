@@ -1577,8 +1577,7 @@ void __wine_fix_memory_info(MEMORY_BASIC_INFORMATION* Info) {
 // Wine calls this around NtWriteVirtualMemory into this process. The wineserver writes the memory, which faults on a page
 // FEX trapped, so the pages are made writable for the write and code compiled from them meanwhile is dropped at its end,
 // see BeginUntrackedWrite. A query reports such a page writable, so kernelbase's WriteProcessMemory doesn't protect it
-// first. Wine also calls it around the second try of NtReadVirtualMemory and NtQuerySystemInformation, whose unix side
-// writes the buffer the same way, after the first one failed with STATUS_ACCESS_VIOLATION.
+// first.
 void __wine_notify_memory_write(void* Address, SIZE_T Size, BOOL After) {
   auto* ThreadState = GetTLS().ThreadState();
   if (!InvalidationTracker || !ThreadState || !Address || !Size) {

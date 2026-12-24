@@ -174,6 +174,71 @@ static bool StoreCAS8(uint8_t& Expected, uint8_t Val, uint64_t Addr) {
   return Atom.compare_exchange_strong(Expected, Val);
 }
 
+template<typename T>
+static bool StoreCAS(T& Expected, T Val, uint64_t Addr) {
+  if constexpr (sizeof(T) == 8) {
+    return StoreCAS64(Expected, Val, Addr);
+  } else if constexpr (sizeof(T) == 4) {
+    return StoreCAS32(Expected, Val, Addr);
+  } else {
+    return StoreCAS8(Expected, Val, Addr);
+  }
+}
+
+/**
+ * @brief Stores the operand's bytes of one half, for as long as they have the expected value.
+ *
+ * @param Expected Holds the value found when this returns false
+ * @param Operand Mask of the bytes that belong to the operand. The others keep the value they have in memory.
+ */
+template<typename T>
+static bool StoreSplitHalf(T& Expected, T Desired, T Operand, uint64_t Addr) {
+  const T Old = Expected;
+  while (!StoreCAS<T>(Expected, (Expected & ~Operand) | (Desired & Operand), Addr)) {
+    if ((Expected ^ Old) & Operand) {
+      return false;
+    }
+  }
+  return true;
+}
+
+enum class SplitCASResult {
+  Stored,
+  // The operand did not have the expected value
+  Unexpected,
+  // It stopped having it once the upper half was stored
+  Tear,
+};
+
+/**
+ * @brief Compares and exchanges an operand that no single atomic covers, as two naturally aligned halves.
+ *
+ * The upper half is stored first. From then on a store of another thread to a byte next to the operand must not send the caller
+ * back to the start, which would apply the operation a second time to that half. Only the lower half is tried again.
+ *
+ * If the operand's own bytes in the lower half have changed, the upper half is put back, so that an exchange that fails has
+ * stored nothing. Another thread can see the upper half until then. It also stays if it has been overwritten in the meantime.
+ *
+ * @param Expected The halves, lower first. Holds the values found if the operand is not stored.
+ * @param Operand Masks of the bytes that belong to the operand
+ */
+template<typename T>
+static SplitCASResult StoreSplitCAS(T (&Expected)[2], const T (&Desired)[2], const T (&Operand)[2], uint64_t Addr) {
+  const uint64_t AddrUpper = Addr + sizeof(T);
+  if (!StoreSplitHalf<T>(Expected[1], Desired[1], Operand[1], AddrUpper)) {
+    return SplitCASResult::Unexpected;
+  }
+  if (StoreSplitHalf<T>(Expected[0], Desired[0], Operand[0], Addr)) {
+    return SplitCASResult::Stored;
+  }
+
+  T Upper = (Expected[1] & ~Operand[1]) | (Desired[1] & Operand[1]);
+  if (!StoreSplitHalf<T>(Upper, Expected[1], Operand[1], AddrUpper)) {
+    Expected[1] = Upper;
+  }
+  return SplitCASResult::Tear;
+}
+
 static uint16_t DoLoad16(uint64_t Addr) {
   uint64_t AlignmentMask = 0b1111;
   if ((Addr & AlignmentMask) == 15) {
@@ -410,27 +475,21 @@ static bool RunCASPAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg1, uint3
         TmpDesired &= NegMask;
         TmpDesired |= Desired;
 
-        uint64_t TmpExpectedLower = TmpExpected;
-        uint64_t TmpExpectedUpper = TmpExpected >> 64;
-
-        uint64_t TmpDesiredLower = TmpDesired;
-        uint64_t TmpDesiredUpper = TmpDesired >> 64;
-
         if (TmpExpected == TmpActual) {
-          if (StoreCAS64(TmpExpectedUpper, TmpDesiredUpper, AddrUpper)) {
-            if (StoreCAS64(TmpExpectedLower, TmpDesiredLower, Addr)) {
-              // Stored successfully
-              return true;
-            } else {
-              // CAS managed to tear, we can't really solve this
-              // Continue down the path to let the guest know values weren't expected
-              FEXCORE_TELEMETRY_SET(TYPE_CAS_128BIT_TEAR, 1);
-            }
+          uint64_t Halves[] = {static_cast<uint64_t>(TmpExpected), static_cast<uint64_t>(TmpExpected >> 64)};
+          const auto Result = StoreSplitCAS<uint64_t>(Halves, {static_cast<uint64_t>(TmpDesired), static_cast<uint64_t>(TmpDesired >> 64)},
+                                                      {static_cast<uint64_t>(Mask), static_cast<uint64_t>(Mask >> 64)}, Addr);
+          if (Result == SplitCASResult::Stored) {
+            // Stored successfully
+            return true;
+          }
+          if (Result == SplitCASResult::Tear) {
+            FEXCORE_TELEMETRY_SET(TYPE_CAS_128BIT_TEAR, 1);
           }
 
-          TmpExpected = TmpExpectedUpper;
+          TmpExpected = Halves[1];
           TmpExpected <<= 64;
-          TmpExpected |= TmpExpectedLower;
+          TmpExpected |= Halves[0];
         } else {
           // Mismatch up front
           TmpExpected = TmpActual;
@@ -660,28 +719,22 @@ static uint16_t DoCAS16(uint16_t DesiredSrc, uint16_t ExpectedSrc, uint64_t Addr
       Actual |= ActualLower;
 
       uint16_t Desired = DesiredFunction(Actual, DesiredSrc);
-      uint8_t DesiredLower = Desired;
-      uint8_t DesiredUpper = Desired >> 8;
-
       uint16_t Expected = ExpectedFunction(Actual, ExpectedSrc);
-      uint8_t ExpectedLower = Expected;
-      uint8_t ExpectedUpper = Expected >> 8;
 
-      bool Tear = false;
-      if (ActualUpper == ExpectedUpper && ActualLower == ExpectedLower) {
-        if (StoreCAS8(ExpectedUpper, DesiredUpper, AddrUpper)) {
-          if (StoreCAS8(ExpectedLower, DesiredLower, Addr)) {
-            // Stored successfully
-            return Expected;
-          } else {
-            // CAS managed to tear, we can't really solve this
-            // Continue down the path to let the guest know values weren't expected
-            Tear = true;
-            FEXCORE_TELEMETRY_SET(TYPE_CAS_16BIT_TEAR, 1);
-          }
+      if (Actual == Expected) {
+        uint8_t Halves[] = {ActualLower, ActualUpper};
+        const auto Result =
+          StoreSplitCAS<uint8_t>(Halves, {static_cast<uint8_t>(Desired), static_cast<uint8_t>(Desired >> 8)}, {0xFF, 0xFF}, Addr);
+        if (Result == SplitCASResult::Stored) {
+          // Stored successfully
+          return Expected;
+        }
+        if (Result == SplitCASResult::Tear) {
+          FEXCORE_TELEMETRY_SET(TYPE_CAS_16BIT_TEAR, 1);
         }
 
-        ActualLower = ExpectedLower;
+        ActualLower = Halves[0];
+        ActualUpper = Halves[1];
       }
 
       // If the bits changed that we were wanting to change then we have failed and can return
@@ -690,16 +743,7 @@ static uint16_t DoCAS16(uint16_t DesiredSrc, uint16_t ExpectedSrc, uint64_t Addr
       FailedResult <<= 8;
       FailedResult |= ActualLower;
 
-      if constexpr (Retry) {
-        if (Tear) {
-          // If we are retrying and tearing then we can't do anything here
-          // XXX: Resolve with TME
-          return FailedResult;
-        } else {
-          // We can retry safely
-        }
-      } else {
-        // Without Retry (CAS) then we have failed regardless of tear
+      if constexpr (!Retry) {
         // CAS failed but handled successfully
         return FailedResult;
       }
@@ -947,29 +991,21 @@ static uint32_t DoCAS32(uint32_t DesiredSrc, uint32_t ExpectedSrc, uint64_t Addr
       TmpDesired &= NegMask;
       TmpDesired |= Desired << (Alignment * 8);
 
-      bool Tear = false;
       if (TmpExpected == TmpActual) {
-        uint32_t TmpExpectedLower = TmpExpected;
-        uint32_t TmpExpectedUpper = TmpExpected >> 32;
-
-        uint32_t TmpDesiredLower = TmpDesired;
-        uint32_t TmpDesiredUpper = TmpDesired >> 32;
-
-        if (StoreCAS32(TmpExpectedUpper, TmpDesiredUpper, AddrUpper)) {
-          if (StoreCAS32(TmpExpectedLower, TmpDesiredLower, Addr)) {
-            // Stored successfully
-            return Expected;
-          } else {
-            // CAS managed to tear, we can't really solve this
-            // Continue down the path to let the guest know values weren't expected
-            Tear = true;
-            FEXCORE_TELEMETRY_SET(TYPE_CAS_32BIT_TEAR, 1);
-          }
+        uint32_t Halves[] = {static_cast<uint32_t>(TmpExpected), static_cast<uint32_t>(TmpExpected >> 32)};
+        const auto Result = StoreSplitCAS<uint32_t>(Halves, {static_cast<uint32_t>(TmpDesired), static_cast<uint32_t>(TmpDesired >> 32)},
+                                                    {static_cast<uint32_t>(Mask), static_cast<uint32_t>(Mask >> 32)}, Addr);
+        if (Result == SplitCASResult::Stored) {
+          // Stored successfully
+          return Expected;
+        }
+        if (Result == SplitCASResult::Tear) {
+          FEXCORE_TELEMETRY_SET(TYPE_CAS_32BIT_TEAR, 1);
         }
 
-        TmpExpected = TmpExpectedUpper;
+        TmpExpected = Halves[1];
         TmpExpected <<= 32;
-        TmpExpected |= TmpExpectedLower;
+        TmpExpected |= Halves[0];
       } else {
         // Mismatch up front
         TmpExpected = TmpActual;
@@ -990,16 +1026,7 @@ static uint32_t DoCAS32(uint32_t DesiredSrc, uint32_t ExpectedSrc, uint64_t Addr
       // This means our CAS fails because what we wanted to store was already stored
       uint32_t FailedResult = FailedResultOurBits >> (Alignment * 8);
 
-      if constexpr (Retry) {
-        if (Tear) {
-          // If we are retrying and tearing then we can't do anything here
-          // XXX: Resolve with TME
-          return FailedResult;
-        } else {
-          // We can retry safely
-        }
-      } else {
-        // Without Retry (CAS) then we have failed regardless of tear
+      if constexpr (!Retry) {
         // CAS failed but handled successfully
         return FailedResult;
       }
@@ -1181,29 +1208,21 @@ static uint64_t DoCAS64(uint64_t DesiredSrc, uint64_t ExpectedSrc, uint64_t Addr
       TmpDesired &= NegMask;
       TmpDesired |= Desired << (Alignment * 8);
 
-      uint64_t TmpExpectedLower = TmpExpected;
-      uint64_t TmpExpectedUpper = TmpExpected >> 64;
-
-      uint64_t TmpDesiredLower = TmpDesired;
-      uint64_t TmpDesiredUpper = TmpDesired >> 64;
-
-      bool Tear = false;
       if (TmpExpected == TmpActual) {
-        if (StoreCAS64(TmpExpectedUpper, TmpDesiredUpper, AddrUpper)) {
-          if (StoreCAS64(TmpExpectedLower, TmpDesiredLower, Addr)) {
-            // Stored successfully
-            return Expected;
-          } else {
-            // CAS managed to tear, we can't really solve this
-            // Continue down the path to let the guest know values weren't expected
-            Tear = true;
-            FEXCORE_TELEMETRY_SET(TYPE_CAS_64BIT_TEAR, 1);
-          }
+        uint64_t Halves[] = {static_cast<uint64_t>(TmpExpected), static_cast<uint64_t>(TmpExpected >> 64)};
+        const auto Result = StoreSplitCAS<uint64_t>(Halves, {static_cast<uint64_t>(TmpDesired), static_cast<uint64_t>(TmpDesired >> 64)},
+                                                    {static_cast<uint64_t>(Mask), static_cast<uint64_t>(Mask >> 64)}, Addr);
+        if (Result == SplitCASResult::Stored) {
+          // Stored successfully
+          return Expected;
+        }
+        if (Result == SplitCASResult::Tear) {
+          FEXCORE_TELEMETRY_SET(TYPE_CAS_64BIT_TEAR, 1);
         }
 
-        TmpExpected = TmpExpectedUpper;
+        TmpExpected = Halves[1];
         TmpExpected <<= 64;
-        TmpExpected |= TmpExpectedLower;
+        TmpExpected |= Halves[0];
       } else {
         // Mismatch up front
         TmpExpected = TmpActual;
@@ -1224,16 +1243,7 @@ static uint64_t DoCAS64(uint64_t DesiredSrc, uint64_t ExpectedSrc, uint64_t Addr
       // This means our CAS fails because what we wanted to store was already stored
       uint64_t FailedResult = FailedResultOurBits >> (Alignment * 8);
 
-      if constexpr (Retry) {
-        if (Tear) {
-          // If we are retrying and tearing then we can't do anything here
-          // XXX: Resolve with TME
-          return FailedResult;
-        } else {
-          // We can retry safely
-        }
-      } else {
-        // Without Retry (CAS) then we have failed regardless of tear
+      if constexpr (!Retry) {
         // CAS failed but handled successfully
         return FailedResult;
       }

@@ -44,6 +44,23 @@ typedef struct _CHPE_V2_CPU_AREA_INFO {
   ULONG64 EmulatorDataInline;       /* 050 */
 } CHPE_V2_CPU_AREA_INFO, *PCHPE_V2_CPU_AREA_INFO;
 
+// The start of the list Wine queues the cross-process work on. The first word of a header is 0 when its list is empty.
+typedef struct _CROSS_PROCESS_WORK_LIST {
+  struct {
+    UINT First;
+    UINT Counter;
+  } FreeList, WorkList;
+} CROSS_PROCESS_WORK_LIST;
+
+typedef struct _CHPEV2_PROCESS_INFO {
+  ULONG Wow64ExecuteFlags;                       /* 000 */
+  USHORT NativeMachineType;                      /* 004 */
+  USHORT EmulatedMachineType;                    /* 006 */
+  HANDLE SectionHandle;                          /* 008 */
+  CROSS_PROCESS_WORK_LIST* CrossProcessWorkList; /* 010 */
+  void* unknown;                                 /* 018 */
+} CHPEV2_PROCESS_INFO;
+
 typedef struct {
   ULONG version;
   ULONG unknown1[3];
@@ -206,7 +223,7 @@ typedef struct __PEB {                    /* win32/win64 */
   SIZE_T MinimumStackCommit;         /* 208/318 */
   PVOID* FlsCallback;                /* 20c/320 */
   LIST_ENTRY FlsListHead;            /* 210/328 */
-  PRTL_BITMAP FlsBitmap;             /* 218/338 */
+  CHPEV2_PROCESS_INFO* ChpeV2ProcessInfo; /* 218/338 */
   ULONG FlsBitmapBits[4];            /* 21c/340 */
   ULONG FlsHighIndex;                /* 22c/350 */
   PVOID WerRegistrationData;         /* 230/358 */

@@ -34,6 +34,7 @@ $end_info$
 #include "Windows/Common/EnvironmentVariablesHandling.h"
 #include "Windows/Common/FEXUnixLib.h"
 #include "Windows/Common/HardwareTSO.h"
+#include "Windows/Common/X87Context.h"
 #include "Common/CallRetStack.h"
 #include "Common/JITGuardPage.h"
 #include "Common/Config.h"
@@ -127,6 +128,7 @@ struct FrontendThreadData {
   bool HoldsCodeLock {};
   FEX::Windows::InvalidationTracker::FaultRetry LastFetchRetry {};
   FEX::Windows::InvalidationTracker::FaultRetry LastWriteRetry {};
+  FEX::Windows::X87Context::Copy X87Registers {};
   // The untracked write of an NtWriteVirtualMemory in progress, see __wine_notify_memory_write
   bool InUntrackedWrite {};
   uint64_t UntrackedWriteAddress {};
@@ -548,7 +550,6 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
     Ymm = (XState->Mask & XSTATE_MASK_AVX) ? reinterpret_cast<__uint128_t*>(&XState->YmmContext) : ZeroYmm;
   }
   CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(XSave->XmmRegisters), Ymm);
-  memcpy(State.mm, XSave->FloatRegisters, sizeof(State.mm));
 
   State.FCW = XSave->ControlWord;
   // Exception flags are not kept, as in LDMXCSR.
@@ -561,6 +562,9 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
   State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
   State.AbridgedFTW = XSave->TagWord;
+  GetFrontendThreadData(Thread)->X87Registers.Load(
+    State.mm, reinterpret_cast<const FEX::Windows::X87Context::RegisterFile&>(XSave->FloatRegisters),
+    State.flags[FEXCore::X86State::X87FLAG_TOP_LOC], State.AbridgedFTW, State.FCW, X87ReducedPrecision);
 
   // If any of the debug register state changed then we need to invalidate.
   const bool Dr0Changed = (Context->Dr0 != State.Dr[0]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 16) | (0b11 << 0)));
@@ -656,7 +660,9 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
     Ymm = reinterpret_cast<__uint128_t*>(&XState->YmmContext);
   }
   CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(XSave->XmmRegisters), Ymm);
-  memcpy(XSave->FloatRegisters, State.mm, sizeof(State.mm));
+  auto& X87Registers = GetFrontendThreadData(Thread)->X87Registers.Store(State.mm, State.flags[FEXCore::X86State::X87FLAG_TOP_LOC],
+                                                                         State.FCW, X87ReducedPrecision);
+  memcpy(XSave->FloatRegisters, X87Registers, sizeof(X87Registers));
 
   XSave->ControlWord = FEXCore::FPState::ReconstructFCW(State.FCW);
   XSave->MxCsr = State.mxcsr;
@@ -667,7 +673,10 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
 
   Context->FloatSave.ControlWord = XSave->ControlWord;
   Context->FloatSave.StatusWord = XSave->StatusWord;
-  Context->FloatSave.TagWord = FEXCore::FPState::ConvertFromAbridgedFTW(XSave->StatusWord, State.mm, XSave->TagWord);
+  Context->FloatSave.TagWord = FEXCore::FPState::ConvertFromAbridgedFTW(XSave->StatusWord, X87Registers, XSave->TagWord);
+  for (size_t i = 0; i < std::size(X87Registers); ++i) {
+    memcpy(&Context->FloatSave.RegisterArea[i * 10], X87Registers[i], 10);
+  }
   Context->FloatSave.ErrorOffset = XSave->ErrorOffset;
   Context->FloatSave.ErrorSelector = XSave->ErrorSelector | (XSave->ErrorOpcode << 16);
   Context->FloatSave.DataOffset = XSave->DataOffset;

@@ -33,6 +33,7 @@ $end_info$
 #include "Windows/Common/EnvironmentVariablesHandling.h"
 #include "Windows/Common/FEXUnixLib.h"
 #include "Windows/Common/HardwareTSO.h"
+#include "Windows/Common/X87Context.h"
 #include "Common/CallRetStack.h"
 #include "Common/JITGuardPage.h"
 #include "Common/Config.h"
@@ -161,6 +162,7 @@ struct FrontendThreadData {
   bool HoldsCodeLock {};
   FEX::Windows::InvalidationTracker::FaultRetry LastFetchRetry {};
   FEX::Windows::InvalidationTracker::FaultRetry LastWriteRetry {};
+  FEX::Windows::X87Context::Copy X87Registers {};
   // The untracked write of an NtReadFile or NtWriteVirtualMemory in progress, see BTCpu64NotifyReadFile and
   // __wine_notify_memory_write
   bool InUntrackedRead {};
@@ -181,6 +183,7 @@ std::optional<FEX::Windows::InvalidationTracker> InvalidationTracker;
 std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
 std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
 std::optional<FEX::Windows::ImageTracker> ImageTracker;
+bool X87ReducedPrecision {};
 // Set before ProcessInit by a Wine that calls __wine_fix_memory_info after each query of the guest
 bool WineFixesMemoryInfo {};
 
@@ -579,12 +582,10 @@ static uint16_t GetX87StatusWord(const FEXCore::Core::CPUState& State) {
          (State.flags[FEXCore::X86State::X87FLAG_C3_LOC] << 14) | State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
 }
 
-// An ARM64EC context holds the low 80 bits of each x87 register slot (see StoreStateToPackedECContext), and has no place
-// for the x87 control, status and tag words. An x64 context that ntdll converts from one, as for every reentry into the
-// JIT through BeginSimulation, carries zeroes for the words and the rest of each slot. FromECContext is true for those:
-// the thread's own words and the rest of each slot are kept then, since only emulated code changes them. With reduced
-// precision x87 the rest of a slot holds the integer a value was loaded from, which the x87 code checks against the
-// value before using it.
+// An ARM64EC context holds the 80 bits of each x87 register (see StoreStateToPackedECContext), and has no place for the
+// x87 control, status and tag words. An x64 context that ntdll converts from one, as for every reentry into the JIT
+// through BeginSimulation, carries zeroes for the words. FromECContext is true for those: the thread's own words are
+// kept then, since only emulated code changes them.
 static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, CONTEXT& Context, bool FromECContext) {
   auto& State = Thread->CurrentFrame->State;
 
@@ -645,11 +646,11 @@ static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, C
       CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(Context.FltSave.XmmRegisters), nullptr);
     }
     if (FromECContext) {
-      for (size_t i = 0; i < std::size(State.mm); i++) {
-        State.mm[i][0] = Context.FltSave.FloatRegisters[i].Low;
-        State.mm[i][1] = (State.mm[i][1] & ~0xffffULL) | (static_cast<uint64_t>(Context.FltSave.FloatRegisters[i].High) & 0xffff);
-      }
+      GetFrontendThreadData(Thread)->X87Registers.Load(
+        State.mm, reinterpret_cast<const FEX::Windows::X87Context::RegisterFile&>(Context.FltSave.FloatRegisters),
+        State.flags[FEXCore::X86State::X87FLAG_TOP_LOC], State.AbridgedFTW, State.FCW, X87ReducedPrecision);
     } else {
+      // The first context of a thread, whose registers are zero in both formats
       memcpy(State.mm, Context.FltSave.FloatRegisters, sizeof(State.mm));
     }
   }
@@ -788,16 +789,18 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
 
   CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(&ECContext.V[0]), reinterpret_cast<__uint128_t*>(&ECContext.V[16]));
 
-  ECContext.Lr = State.mm[0][0];
-  ECContext.X6 = State.mm[1][0];
-  ECContext.X7 = State.mm[2][0];
-  ECContext.X9 = State.mm[3][0];
-  ECContext.X16 = (State.mm[3][1] & 0xffff) << 48 | (State.mm[2][1] & 0xffff) << 32 | (State.mm[1][1] & 0xffff) << 16 | (State.mm[0][1] & 0xffff);
-  ECContext.X10 = State.mm[4][0];
-  ECContext.X11 = State.mm[5][0];
-  ECContext.X12 = State.mm[6][0];
-  ECContext.X15 = State.mm[7][0];
-  ECContext.X17 = (State.mm[7][1] & 0xffff) << 48 | (State.mm[6][1] & 0xffff) << 32 | (State.mm[5][1] & 0xffff) << 16 | (State.mm[4][1] & 0xffff);
+  const auto& ST = GetFrontendThreadData(Thread)->X87Registers.Store(State.mm, State.flags[FEXCore::X86State::X87FLAG_TOP_LOC], State.FCW,
+                                                                     X87ReducedPrecision);
+  ECContext.Lr = ST[0][0];
+  ECContext.X6 = ST[1][0];
+  ECContext.X7 = ST[2][0];
+  ECContext.X9 = ST[3][0];
+  ECContext.X16 = ST[3][1] << 48 | ST[2][1] << 32 | ST[1][1] << 16 | ST[0][1];
+  ECContext.X10 = ST[4][0];
+  ECContext.X11 = ST[5][0];
+  ECContext.X12 = ST[6][0];
+  ECContext.X15 = ST[7][0];
+  ECContext.X17 = ST[7][1] << 48 | ST[6][1] << 32 | ST[5][1] << 16 | ST[4][1];
 
   // Zero all disallowed registers
   ECContext.X13 = 0;
@@ -1079,6 +1082,8 @@ NTSTATUS ProcessInit() {
   const uintptr_t KiUserExceptionDispatcherFFS = reinterpret_cast<uintptr_t>(GetProcAddress(NtDll, "KiUserExceptionDispatcher"));
   Exception::KiUserExceptionDispatcher = NtDllRedirectionLUT[KiUserExceptionDispatcherFFS - NtDllBase] + NtDllBase;
 
+  FEX_CONFIG_OPT(X87ReducedPrecisionConfig, X87REDUCEDPRECISION);
+  X87ReducedPrecision = X87ReducedPrecisionConfig();
   FEX_CONFIG_OPT(ProfileStats, PROFILESTATS);
   FEX_CONFIG_OPT(StartupSleep, STARTUPSLEEP);
   FEX_CONFIG_OPT(StartupSleepProcName, STARTUPSLEEPPROCNAME);

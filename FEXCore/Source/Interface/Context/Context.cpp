@@ -33,6 +33,7 @@ void FEXCore::Context::ContextImpl::SetSignalDelegator(FEXCore::SignalDelegator*
 
 void FEXCore::Context::ContextImpl::SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) {
   SyscallHandler = Handler;
+  StrictSplitLockMutex.SetHandler(Handler);
   SourcecodeResolver = Handler->GetSourcecodeResolver();
 }
 

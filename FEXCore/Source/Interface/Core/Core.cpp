@@ -655,12 +655,12 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
 
     CodeInvalidationMutex.StealAndDropActiveLocks();
     if (Config.StrictInProcessSplitLocks) {
-      StrictSplitLockMutex = 0;
+      StrictSplitLockMutex.Reset();
     }
   } else {
     CodeInvalidationMutex.unlock();
     if (Config.StrictInProcessSplitLocks) {
-      FEXCore::Utils::SpinWaitLock::unlock(&StrictSplitLockMutex);
+      StrictSplitLockMutex.Reset();
     }
   }
 }
@@ -669,7 +669,7 @@ void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   CodeInvalidationMutex.lock();
   Allocator::LockBeforeFork(Thread);
   if (Config.StrictInProcessSplitLocks) {
-    FEXCore::Utils::SpinWaitLock::lock(&StrictSplitLockMutex);
+    StrictSplitLockMutex.lock();
   }
 
   DiskCache.LockBeforeFork(Thread);

@@ -146,6 +146,10 @@ public:
   FEX_DEFAULT_VISIBILITY virtual void ResumeBackgroundThreads() {}
   FEX_DEFAULT_VISIBILITY virtual void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) = 0;
   FEX_DEFAULT_VISIBILITY virtual void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) = 0;
+
+  // Frees the lock of the split locks if the current thread's ID holds it. For a thread that starts, whose ID an ended
+  // thread may have had, and for a fault in FEX's own code that goes to the guest, which may not come back.
+  FEX_DEFAULT_VISIBILITY virtual void AbandonSplitLock() = 0;
   FEX_DEFAULT_VISIBILITY virtual void SetThunkHandler(FEXCore::ThunkHandler* Handler) = 0;
 
   FEX_DEFAULT_VISIBILITY virtual void SetCPUIDHostFeatures(const FEXCore::CPUID::ARMFeatureRegisters& FeatureRegs) = 0;

@@ -83,9 +83,17 @@ public:
   // write to memory this returns false for can't affect any code.
   bool OverlapsExecutableInterval(uint64_t Address, uint64_t Size);
   void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
+  // The fault a thread last ran again, see HandleFetchFault and HandleRWXAccessViolation
+  struct FaultRetry {
+    uint64_t Address {};
+    uint64_t Generation {};
+    bool operator==(const FaultRetry&) const = default;
+  };
   // Makes a page FEX trapped writable again after a write fault. A page whose writes keep faulting, see CountWriteFault,
-  // isn't trapped again: code compiled from it checks its instructions instead.
-  bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress);
+  // isn't trapped again: code compiled from it checks its instructions instead. Returns whether the store runs again. That
+  // is also the case where another thread made the page writable, and no longer executable, between the store and here.
+  // LastRetry is per thread, null before the thread has one. Called with ThreadCreationMutex held.
+  bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress, FaultRetry* LastRetry);
 
   // Invalidates code in the input interval and unprotects any RWX intervals in it, which code compiled from it then
   // leaves writable until EndUntrackedWrite. If false is returned there was nothing to unprotect and no write to end.
@@ -101,17 +109,11 @@ public:
     GuardPage, // Raise the guard page's exception instead
     Retry,     // Run the instruction again
   };
-  // The fault a thread last ran again, see HandleFetchFault
-  struct FetchRetry {
-    uint64_t Address {};
-    uint64_t Generation {};
-    bool operator==(const FetchRetry&) const = default;
-  };
   // Address is the first byte the instruction couldn't fetch. A guard page there has its guard used up, as the fault would
   // have on hardware. On a page that is executable now the instruction runs again, unless the thread last ran the same
   // fault again and no compile stopped at the page since. LastRetry is per thread. Called with ThreadCreationMutex held,
   // in a state where the hooks are not called for FEX's syscalls.
-  FetchFault HandleFetchFault(uint64_t Address, FetchRetry& LastRetry);
+  FetchFault HandleFetchFault(uint64_t Address, FaultRetry& LastRetry);
   // A compile's read of guest code faulted at Address, which ends the block there with a fetch fault, see
   // HandleFaultSafeCopyFault. Takes a new generation for the page, as a compile that stops at a page in
   // TrackExecutableMapping does. Called in the compile, which holds the code invalidation mutex shared.
@@ -163,6 +165,9 @@ private:
 
   FEXCore::IntervalList<uint64_t> XIntervals;
   FEXCore::IntervalList<uint64_t> RWXIntervals;
+  // Changes whenever a range leaves RWXIntervals, 0 while none did, protected by IntervalsLock, see
+  // HandleRWXAccessViolation
+  uint64_t RWXRemovalGeneration {};
   // On ARM64EC, an NtQueryVirtualMemory outside of the syscall callback state goes through Wine's wrapper to
   // FixMemoryInfo, which takes this lock shared. So FEX makes every query with this lock held in that state.
   std::shared_mutex IntervalsLock;

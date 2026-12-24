@@ -1745,7 +1745,8 @@ NTSTATUS ThreadInit() {
 
   {
     auto ThreadTID = GetCurrentThreadId();
-    Threads.emplace(ThreadTID, Thread);
+    // Replaces the state of a thread another process terminated, whose TID this one can get
+    Threads.insert_or_assign(ThreadTID, Thread);
     if (StatAllocHandler) {
       Thread->ThreadStats = StatAllocHandler->AllocateSlot(ThreadTID);
     }
@@ -1783,13 +1784,16 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
 
   const auto ThreadTID = reinterpret_cast<uint64_t>(Info.ClientId.UniqueThread);
   bool Self = ThreadTID == GetCurrentThreadId();
+  // Set for a thread that another process has terminated. It can still be ending, or its CPU area can be freed by now and
+  // its TEB belong to a new thread.
+  bool Ended = false;
   if (!Self) {
     CONTEXT TmpContext;
     // Outside of the syscall callback state Wine runs this in, as the wait below goes to the server without msync, and
     // the server holds every wait of a thread it has marked suspended, see ProcessTerm.
     const auto Prev = LeaveSyscallCallback();
     // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
-    NtSuspendThread(*ThreadDup, NULL);
+    Ended = NtSuspendThread(*ThreadDup, NULL) == STATUS_ACCESS_DENIED;
     // This will wait for the thread to be suspended
     TmpContext.ContextFlags = CONTEXT_CONTROL;
     NtGetContextThread(*ThreadDup, &TmpContext);
@@ -1809,6 +1813,8 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
     return Err;
   }
 
+  FEXCore::Core::InternalThreadState* ThreadState;
+  void* EmulatorStack {};
   {
     std::scoped_lock Lock(ThreadCreationMutex);
     auto it = Threads.find(ThreadTID);
@@ -1817,27 +1823,37 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
       return STATUS_SUCCESS;
     }
 
+    ThreadState = it->second;
     Threads.erase(it);
     if (StatAllocHandler) {
-      StatAllocHandler->DeallocateSlot(CPUArea.ThreadState()->ThreadStats);
+      StatAllocHandler->DeallocateSlot(ThreadState->ThreadStats);
     }
 
     // Terminated in the middle of an untracked read or memory write, see BTCpu64NotifyReadFile
-    const auto* FrontendData = GetFrontendThreadData(CPUArea.ThreadState());
+    const auto* FrontendData = GetFrontendThreadData(ThreadState);
     if (FrontendData->InUntrackedRead) {
       InvalidationTracker->EndUntrackedWrite(FrontendData->UntrackedReadAddress, FrontendData->UntrackedReadSize);
     }
+
+    // Under the lock, as another thread that terminates the same one finds no state any more, returns and has it killed.
+    // Its CPU area can then be freed.
+    if (!Ended) {
+      // The readers of the slot take a null one for a thread without FEX state, see ResetToConsistentState
+      CPUArea.ThreadState() = nullptr;
+      EmulatorStack = reinterpret_cast<void*>(CPUArea.EmulatorStackLimit());
+      if (!Self) {
+        // Part of the frame freed below
+        CPUArea.Area->SuspendDoorbell = nullptr;
+      }
+    }
   }
-  auto ThreadState = CPUArea.ThreadState();
-  // The readers of the slot take a null one for a thread without FEX state, see ResetToConsistentState
-  CPUArea.ThreadState() = nullptr;
 
   // The doorbell is part of the frame freed below. The hardware TSO hooks in Module.S read through this pointer on
   // the syscalls that follow (NtTerminateThread), so they must not see a stale one. Another thread is suspended here
-  // and is killed next. The current thread is in the syscall callback state, where Wine suspends it cooperatively only
-  // while it has a doorbell, and the teardown below takes FEX locks. So until the teardown is done, its doorbell, and
-  // the hardware TSO state that the hooks read after it, live in the CPU area slot of the JIT entry point, which no code
-  // uses any more, and that doorbell takes over a suspend requested through the old one.
+  // and is killed next; it has lost its doorbell above. The current thread is in the syscall callback state, where Wine
+  // suspends it cooperatively only while it has a doorbell, and the teardown below takes FEX locks. So until the teardown
+  // is done, its doorbell, and the hardware TSO state that the hooks read after it, live in the CPU area slot of the JIT
+  // entry point, which no code uses any more, and that doorbell takes over a suspend requested through the old one.
   if (Self) {
     auto* const TermDoorbell = reinterpret_cast<uint32_t*>(&CPUArea.Area->EmulatorData[2]);
     auto* const OldDoorbell = CPUArea.Area->SuspendDoorbell;
@@ -1849,8 +1865,6 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
     if (OldDoorbell && *static_cast<volatile ULONG*>(OldDoorbell)) {
       TermDoorbell[0] = *OldDoorbell;
     }
-  } else {
-    CPUArea.Area->SuspendDoorbell = nullptr;
   }
 
   delete GetFrontendThreadData(ThreadState);
@@ -1860,7 +1874,9 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
 
   FEX::Windows::CallRetStack::DestroyThread(ThreadState);
   CTX->DestroyThread(ThreadState);
-  ::VirtualFree(reinterpret_cast<void*>(CPUArea.EmulatorStackLimit()), 0, MEM_RELEASE);
+  if (EmulatorStack) {
+    ::VirtualFree(EmulatorStack, 0, MEM_RELEASE);
+  }
   if (Self) {
     FEX::Windows::DeinitCRTThread();
 

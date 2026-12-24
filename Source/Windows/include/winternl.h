@@ -487,6 +487,10 @@ typedef enum _MEMORY_INFORMATION_CLASS {
   MemoryFexStatsShm = 2000,
 } MEMORY_INFORMATION_CLASS;
 
+// Wine extension to the protection of NtProtectVirtualMemory: the write access is only taken away to see the writes to
+// the page. Wine's unix side then still writes to it, and queues CrossProcessMemoryWrite for the write.
+#define PAGE_WINE_TRAP_WRITES 0x01000000
+
 #define SystemEmulationBasicInformation (SYSTEM_INFORMATION_CLASS)62
 
 #define MEM_EXECUTE_OPTION_DISABLE 0x01

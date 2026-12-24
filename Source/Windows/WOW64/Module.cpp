@@ -1219,7 +1219,8 @@ static void InitThreadLocked() {
 
   auto ThreadTID = GetCurrentThreadId();
   Thread->FrontendPtr = new FrontendThreadData(TLS);
-  Threads.emplace(ThreadTID, Thread);
+  // Replaces the state of a thread another process terminated, whose TID this one can get
+  Threads.insert_or_assign(ThreadTID, Thread);
   if (StatAllocHandler) {
     Thread->ThreadStats = StatAllocHandler->AllocateSlot(ThreadTID);
   }
@@ -1277,10 +1278,12 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
   LogMan::Msg::IFmt("Terminating {}", Info.ClientId.UniqueThread);
   const auto ThreadTID = reinterpret_cast<uint64_t>(Info.ClientId.UniqueThread);
   bool Self = ThreadTID == GetCurrentThreadId();
+  // Set for a thread that another process has terminated. It can still be ending, or its TEB belong to a new thread by now.
+  bool Ended = false;
   if (!Self) {
     CONTEXT TmpContext;
     // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
-    RtlWow64SuspendThread(*ThreadDup, NULL);
+    Ended = RtlWow64SuspendThread(*ThreadDup, NULL) == STATUS_ACCESS_DENIED;
     // This will wait for the thread to be suspended
     TmpContext.ContextFlags = CONTEXT_CONTROL;
     NtGetContextThread(*ThreadDup, &TmpContext);
@@ -1345,16 +1348,18 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
       return;
     }
 
+    auto ThreadState = it->second;
     Threads.erase(it);
     if (StatAllocHandler) {
-      StatAllocHandler->DeallocateSlot(TLS.ThreadState()->ThreadStats);
+      StatAllocHandler->DeallocateSlot(ThreadState->ThreadStats);
     }
-    auto ThreadState = TLS.ThreadState();
 
     // The readers of the slot take a null one for a thread without FEX state, see BTCpuResetToConsistentStateImpl
-    TLS.ThreadState() = nullptr;
-    if (!Self) {
-      TLS.CpuArea() = nullptr;
+    if (!Ended) {
+      TLS.ThreadState() = nullptr;
+      if (!Self) {
+        TLS.CpuArea() = nullptr;
+      }
     }
     AreaSwitch.TornDown = true;
     // Terminated in the middle of an untracked write, see __wine_notify_memory_write

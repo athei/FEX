@@ -160,6 +160,7 @@
     "FloatCompareOp": "FloatCompareOp",
     "NamedVectorConstant": "FEXCore::IR::NamedVectorConstant",
     "IndexNamedVectorConstant": "FEXCore::IR::IndexNamedVectorConstant",
+    "PendingVectorState": "FEXCore::IR::PendingVectorState",
     "ShiftType": "FEXCore::IR::ShiftType",
     "BranchHint": "FEXCore::IR::BranchHint",
     "Array16": "std::array<uint8_t, 16>"
@@ -227,10 +228,20 @@
           "Metadata of the x87 stack pass, which emits no code. Follows the last memory access of a guest instruction and",
           "reads the values of its X87StackMap ops, without filling them, so that their registers aren't reused before that",
           "access: FSTP and FISTP store after the last use of the value they pop, and a later instruction can pop or",
-          "overwrite a value without reading it."
+          "overwrite a value without reading it. The dispatcher emits it likewise for the values of PendingVector ops."
         ],
         "HasSideEffects": true,
         "JITDispatchOverride": "NoOp"
+      },
+
+      "PendingVector u8:$Index, PendingVectorState:$State, FPR:$Value": {
+        "Desc": [
+          "Metadata of the dispatcher, which emits no code, for ReconstructPendingVectors to write a vector register to the",
+          "context when a fault interrupts the block. From here on the context doesn't have the value of MMX register Index,",
+          "or of the upper half of YMM register Index - 8, until the next op for the same register. State says where it is.",
+          "The register allocator replaces Value with its location, as for an X87StackMap."
+        ],
+        "HasSideEffects": true
       },
 
       "X87StoreSingle OpSize:#Size, FPR:$Value, GPR:$Addr, GPR:$Offset, MemOffsetType:$OffsetType, u8:$OffsetScale, i1:$Dual, i1:$Copy": {

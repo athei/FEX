@@ -164,6 +164,12 @@ private:
   bool X87StackMapLastUnknown {};
   bool X87StackMapReduced {};
 
+  // The PendingVector entries of the block for its tail, see JITCodeTail, in
+  // the first PendingVectorSize bytes, and the offset of the last one.
+  fextl::vector<uint8_t> PendingVectorData;
+  size_t PendingVectorSize {};
+  uint64_t PendingVectorOffset {};
+
   FEXCore::Context::ContextImpl* CTX {};
   const FEXCore::IR::IRListView* IR {};
   uint64_t Entry {};

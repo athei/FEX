@@ -118,7 +118,23 @@ namespace CPU {
       // the context as it is, so no reconstruction is worse than none.
       bool HasX87StackMap;
 
-      uint8_t _Pad[2];
+      // If the RIP entries are followed, before the X87StackMap entries, by the
+      // PendingVector entries: the vl64 number of spill slots of the block, the
+      // vl64 size of the entries in bytes, then for each entry
+      //   vl64 HostPCOffset, the offset from the previous entry in instructions
+      //   u8 PendingVectorHeader: the register, see IR.json, and its state
+      //   for a value: the u8 host V register or, if PendingVectorInSpillSlot is
+      //   added to the state, the vl64 number of the spill slot
+      // An entry holds for the host code from its offset up to the next one of
+      // its register. Before the first one, the context has the register.
+      bool HasPendingVectors;
+
+      uint8_t _Pad[1];
+    };
+    enum PendingVectorHeader : uint8_t {
+      PendingVectorIndex = 0x1f,
+      PendingVectorStateShift = 5,
+      PendingVectorInSpillSlot = 2,
     };
     // ReconstructX87State converts each to the register slot's format: an
     // 80-bit float, or a 64-bit float with its upper half as FlushCachedRegs

@@ -338,6 +338,20 @@ static void PrintArg(fextl::ostringstream* out, const IRListView*, ShiftType Arg
   }();
 }
 
+static void PrintArg(fextl::ostringstream* out, const IRListView*, PendingVectorState Arg) {
+  *out << [Arg] {
+    switch (Arg) {
+    case PendingVectorState::FULL: return "Full";
+    case PendingVectorState::PARTIAL: return "Partial";
+    case PendingVectorState::ZERO: return "Zero";
+    case PendingVectorState::STORED: return "Stored";
+    case PendingVectorState::ALL_STORED: return "AllStored";
+    case PendingVectorState::MMX_STORED: return "MMXStored";
+    }
+    return "<Unknown Pending Vector State>";
+  }();
+}
+
 static void PrintArg(fextl::ostringstream* out, const IRListView*, BranchHint Arg) {
   *out << [Arg] {
     switch (Arg) {

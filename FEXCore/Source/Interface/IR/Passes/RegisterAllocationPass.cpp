@@ -126,6 +126,17 @@ private:
   void AllocateX87StackMap(Ref CodeNode, IROp_Header* IROp);
   void MoveX87StackMapValue(Ref Node, uint32_t Location);
 
+  // The values that the last PendingVector op of each register has in a host
+  // register, and the state of that op.
+  struct PendingVector {
+    Ref Value;
+    PendingVectorState State;
+  };
+  std::array<PendingVector, PendingVectorCount> LastPendingVectors {};
+  uint32_t LastPendingVectorMask {};
+  void AllocatePendingVector(IROp_Header* IROp);
+  void MovePendingVector(Ref Node, uint32_t Location);
+
   bool IsValidArg(OrderedNodeWrapper Arg) const {
     if (Arg.IsInvalid()) {
       return false;
@@ -259,11 +270,12 @@ private:
       }
       // End of iteration gunk
 
-      // The metadata of X87StackMap and X87StackKeep doesn't count as a use
-      // for spilling, see AllocateX87StackMap. A value that only they still
-      // read stays allocated with no next use, so spilling takes it first,
-      // with a store where the register would have been free without them.
-      if (IROp->Op != OP_X87STACKMAP && IROp->Op != OP_X87STACKKEEP) {
+      // The metadata of X87StackMap, PendingVector and X87StackKeep doesn't
+      // count as a use for spilling, see AllocateX87StackMap. A value that
+      // only they still read stays allocated with no next use, so spilling
+      // takes it first, with a store where the register would have been free
+      // without them.
+      if (IROp->Op != OP_X87STACKMAP && IROp->Op != OP_PENDINGVECTOR && IROp->Op != OP_X87STACKKEEP) {
         const int NumArgs = IR::GetRAArgs(IROp->Op);
         for (int i = NumArgs - 1; i >= 0; --i) {
           auto V = IROp->Args[i];
@@ -363,7 +375,9 @@ private:
     FreeReg(Reg);
     AnySpilled = true;
     if (!SpillSlots.empty() && SpillSlots[Value]) {
-      MoveX87StackMapValue(Candidate, X87StackMapSpillSlot | ((SpillSlots[Value] - 1) << 9));
+      const uint32_t Location = X87StackMapSpillSlot | ((SpillSlots[Value] - 1) << 9);
+      MoveX87StackMapValue(Candidate, Location);
+      MovePendingVector(Candidate, Location);
     }
   }
 
@@ -643,6 +657,55 @@ void ConstrainedRAPass::MoveX87StackMapValue(Ref Node, uint32_t Location) {
   LastX87StackMap = New;
 }
 
+// Like AllocateX87StackMap, for the one value of a PendingVector op.
+void ConstrainedRAPass::AllocatePendingVector(IROp_Header* IROp) {
+  const auto* Op = IROp->C<IROp_PendingVector>();
+  if (Op->State == PendingVectorState::ALL_STORED || Op->State == PendingVectorState::MMX_STORED) {
+    LastPendingVectorMask &= Op->State == PendingVectorState::ALL_STORED ? 0 : ~0xffU;
+    return;
+  }
+
+  LastPendingVectorMask &= ~(1U << Op->Index);
+  if (IROp->Args[0].IsInvalid()) {
+    return;
+  }
+
+  const bool Kill = IROp->Args[0].HasKill();
+  IROp->Args[0].ClearKill();
+  Ref Node = IR->GetNode(IROp->Args[0]);
+  const auto ID = IR->GetID(Node).Value;
+  if (!SpillSlots.empty() && SpillSlots[ID]) {
+    IROp->Args[0].SetImmediate(X87StackMapSpillSlot | ((SpillSlots[ID] - 1) << 9));
+  } else {
+    LOGMAN_THROW_A_FMT(IsInRegisterFile(Node), "PendingVector value is gone");
+    IROp->Args[0].SetImmediate(SSAToReg[ID].Raw);
+    if (!Kill) {
+      LastPendingVectors[Op->Index] = {.Value = Node, .State = Op->State};
+      LastPendingVectorMask |= 1U << Op->Index;
+    }
+  }
+  if (Kill && IsInRegisterFile(Node)) {
+    FreeReg(SSAToReg[ID]);
+  }
+}
+
+// Like MoveX87StackMapValue, for the PendingVector ops.
+void ConstrainedRAPass::MovePendingVector(Ref Node, uint32_t Location) {
+  for (uint32_t Mask = LastPendingVectorMask; Mask; Mask &= Mask - 1) {
+    const uint32_t Index = std::countr_zero(Mask);
+    const auto& Last = LastPendingVectors[Index];
+    if (Last.Value != Node) {
+      continue;
+    }
+
+    auto New = IREmit->_PendingVector(Index, Last.State, IREmit->Invalid());
+    New.first->Header.Args[0].SetImmediate(Location);
+    if (Location & X87StackMapSpillSlot) {
+      LastPendingVectorMask &= ~(1U << Index);
+    }
+  }
+}
+
 void ConstrainedRAPass::Run(IREmitter* IREmit_) {
   FEXCORE_PROFILE_SCOPED("PassManager::RA");
 
@@ -658,6 +721,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     // Spilling is local, so reset this per-block
     AnySpilled = false;
     LastX87StackMap = nullptr;
+    LastPendingVectorMask = 0;
 
     // At the start of each block, all registers are available.
     for (auto& Class : Classes) {
@@ -737,12 +801,18 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
       // These do not read or write registers, and must be skipped for merging.
       // Since we'd be doing this check anyway for merging, do the check now so
-      // we can skip the rest of the logic too.
-      if (IROp->Op == OP_GUESTOPCODE || IROp->Op == OP_INLINECONSTANT) {
+      // we can skip the rest of the logic too. The metadata ops have
+      // consecutive numbers, so that all others need one comparison for them.
+      static_assert(OP_X87STACKMAP == OP_GUESTOPCODE + 1 && OP_X87STACKKEEP == OP_GUESTOPCODE + 2 && OP_PENDINGVECTOR == OP_GUESTOPCODE + 3);
+      if (IROp->Op >= OP_GUESTOPCODE && IROp->Op <= OP_PENDINGVECTOR) {
+        if (IROp->Op == OP_PENDINGVECTOR) {
+          AllocatePendingVector(IROp);
+        } else if (IROp->Op != OP_GUESTOPCODE) {
+          AllocateX87StackMap(CodeNode, IROp);
+        }
         continue;
       }
-      if (IROp->Op == OP_X87STACKMAP || IROp->Op == OP_X87STACKKEEP) {
-        AllocateX87StackMap(CodeNode, IROp);
+      if (IROp->Op == OP_INLINECONSTANT) {
         continue;
       }
 
@@ -776,6 +846,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
             RemapReg(Old, PhysicalRegister(Copy));
             IREmit->SetWriteCursor(Copy);
             MoveX87StackMapValue(Old, PhysicalRegister(Copy).Raw);
+            MovePendingVector(Old, PhysicalRegister(Copy).Raw);
           }
         }
       }

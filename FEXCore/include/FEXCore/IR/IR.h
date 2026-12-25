@@ -68,6 +68,20 @@ enum NamedVectorConstant : uint8_t {
   NAMED_VECTOR_MAX,
 };
 
+// The registers of the IROp `PendingVector`: MM0 to MM7, then the upper halves of YMM0 to YMM15.
+constexpr uint32_t PendingVectorMMXCount = 8;
+constexpr uint32_t PendingVectorCount = PendingVectorMMXCount + 16;
+
+// Where the value of a register is from an IROp `PendingVector` on. An entry of JITCodeTail holds it in three bits.
+enum class PendingVectorState : uint8_t {
+  FULL = 0,       ///< In the op's value.
+  PARTIAL = 1,    ///< In the op's value, which only has the 64 bits of an MMX register.
+  ZERO = 4,       ///< Zero, without a value, so that it needs no host register.
+  STORED = 5,     ///< In the context.
+  ALL_STORED = 6, ///< In the context, as those of all registers.
+  MMX_STORED = 7, ///< In the context, as those of all MMX registers.
+};
+
 // This enum of named vector constants are linked to an array in CPUBackend.cpp.
 // This is used with the IROp `LoadNamedVectorIndexedConstant` to load a vector constant
 // that would otherwise be costly to materialize.

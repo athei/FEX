@@ -219,6 +219,147 @@ bool ContextImpl::IsCodeValidationRead(FEXCore::Core::InternalThreadState* Threa
          (CRC & CRC32Mask) == CRC32 && Rm(CRC) == CPU::TMP3.Idx() && Rd(CRC) == CPU::TMP1.Idx();
 }
 
+namespace {
+  // Reads the entries that follow a JITCodeTail. Every read stays inside the
+  // block, and Valid turns false when the data ends early or is out of range.
+  class TailReader final {
+    const uint8_t* Data;
+    const uint8_t* End;
+    bool Valid;
+
+    // Decodes from a copy, as a vl64 or vl64pair can read past its first byte
+    // before its size is known.
+    auto Read(auto Decode, size_t MaxSize) {
+      uint8_t Bytes[17] {};
+      memcpy(Bytes, Data, Valid ? std::min<size_t>(MaxSize, End - Data) : 0);
+      const auto Decoded = Decode(Bytes);
+      Valid = Valid && Decoded.Size <= static_cast<size_t>(End - Data);
+      Data += Valid ? Decoded.Size : 0;
+      return Decoded;
+    }
+
+  public:
+    TailReader(const uint8_t* Data, const uint8_t* End)
+      : Data {Data}
+      , End {End}
+      , Valid {Data < End} {}
+
+    int64_t ReadVL64(int64_t Max) {
+      const auto Integer = Read([](const uint8_t* Bytes) { return FEXCore::Utils::vl64::Decode(Bytes); }, 9).Integer;
+      Valid = Valid && Integer >= 0 && Integer <= Max;
+      return Valid ? Integer : 0;
+    }
+
+    uint8_t ReadU8() {
+      Valid = Valid && Data < End;
+      return Valid ? *Data++ : uint8_t {};
+    }
+
+    void SkipRIPEntries(uint32_t Count) {
+      for (uint32_t i = 0; Valid && i < Count; ++i) {
+        Read([](const uint8_t* Bytes) { return FEXCore::Utils::vl64pair::Decode(Bytes); }, 17);
+      }
+    }
+
+    // The part with its size in front, which this reader continues after.
+    TailReader ReadPart() {
+      const auto Size = ReadVL64(Remaining());
+      TailReader Part {Data, Data + Size};
+      Data += Size;
+      return Part;
+    }
+
+    int64_t Remaining() const {
+      return End - Data;
+    }
+
+    bool IsValid() const {
+      return Valid;
+    }
+  };
+} // namespace
+
+void ContextImpl::ReconstructPendingVectors(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const __uint128_t* HostVRegs,
+                                            uint64_t HostSP) {
+  using CPU::CPUBackend;
+  using IR::PendingVectorState;
+  const auto Frame = Thread->CurrentFrame;
+  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
+  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Frame);
+  if (!InlineHeader || !InlineTail->HasPendingVectors || HostPC < BlockBegin || HostPC >= BlockBegin + InlineTail->Size) {
+    return;
+  }
+
+  const uint64_t BlockSize = InlineTail->Size;
+  TailReader Tail {reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries),
+                   reinterpret_cast<const uint8_t*>(BlockBegin + BlockSize)};
+  Tail.SkipRIPEntries(InlineTail->NumberOfRIPEntries);
+  const int64_t SpillSlotCount = Tail.ReadVL64(BlockSize / CPUBackend::MaxSpillSlotSize);
+  auto Entries = Tail.ReadPart();
+
+  struct Register {
+    PendingVectorState State {PendingVectorState::STORED};
+    bool InSpillSlot {};
+    uint32_t Location {};
+  };
+  std::array<Register, IR::PendingVectorCount> Registers;
+
+  uint64_t Offset {};
+  while (Entries.IsValid() && Entries.Remaining()) {
+    Offset += Entries.ReadVL64((BlockSize - Offset) / 4) * 4;
+    if (HostPC < BlockBegin + Offset) {
+      break;
+    }
+
+    const uint8_t Header = Entries.ReadU8();
+    const uint32_t Index = Header & CPUBackend::PendingVectorIndex;
+    const uint8_t State = Header >> CPUBackend::PendingVectorStateShift;
+    if (State == FEXCore::ToUnderlying(PendingVectorState::ALL_STORED) || State == FEXCore::ToUnderlying(PendingVectorState::MMX_STORED)) {
+      const bool All = State == FEXCore::ToUnderlying(PendingVectorState::ALL_STORED);
+      std::fill_n(Registers.begin(), All ? IR::PendingVectorCount : IR::PendingVectorMMXCount, Register {});
+      continue;
+    }
+    if (Index >= IR::PendingVectorCount) {
+      return;
+    }
+
+    auto& Entry = Registers[Index];
+    const bool HasValue = State < FEXCore::ToUnderlying(PendingVectorState::ZERO);
+    Entry.InSpillSlot = HasValue && (State & CPUBackend::PendingVectorInSpillSlot);
+    Entry.State = static_cast<PendingVectorState>(Entry.InSpillSlot ? State & ~CPUBackend::PendingVectorInSpillSlot : State);
+    if (Entry.InSpillSlot) {
+      Entry.Location = Entries.ReadVL64(SpillSlotCount - 1);
+    } else if (HasValue) {
+      Entry.Location = Entries.ReadU8() & 0x1f;
+    }
+  }
+  if (!Tail.IsValid() || !Entries.IsValid()) {
+    return;
+  }
+
+  for (uint32_t i = 0; i < IR::PendingVectorCount; ++i) {
+    const auto& Entry = Registers[i];
+    if (Entry.State == PendingVectorState::STORED) {
+      continue;
+    }
+
+    uint64_t Value[2] {};
+    if (Entry.InSpillSlot) {
+      memcpy(Value, reinterpret_cast<const void*>(HostSP + Entry.Location * CPUBackend::MaxSpillSlotSize), sizeof(Value));
+    } else if (Entry.State != PendingVectorState::ZERO) {
+      memcpy(Value, &HostVRegs[Entry.Location], sizeof(Value));
+    }
+
+    // As FlushRegisterCache writes them.
+    auto& State = Frame->State;
+    auto* Context = i < IR::PendingVectorMMXCount ? State.mm[i] : State.avx_high[i - IR::PendingVectorMMXCount];
+    if (Entry.State == PendingVectorState::PARTIAL) {
+      Value[1] = 0xFFFF | (Config.x87ReducedPrecision() ? 0 : Context[1] & ~0xFFFFULL);
+    }
+    memcpy(Context, Value, sizeof(Value));
+  }
+}
+
 void ContextImpl::ReconstructX87State(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const __uint128_t* HostVRegs, uint64_t HostSP) {
   const auto Frame = Thread->CurrentFrame;
   const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
@@ -227,42 +368,25 @@ void ContextImpl::ReconstructX87State(FEXCore::Core::InternalThreadState* Thread
     return;
   }
 
-  // The X87StackMap entries follow the RIP entries, see JITCodeTail. Every
-  // read stays inside the block, and a tail that ends early or holds values
-  // out of range leaves the thread state as it is.
+  // The X87StackMap entries follow the RIP entries and the PendingVector
+  // entries, see JITCodeTail. A tail that ends early or holds values out of
+  // range leaves the thread state as it is.
   const uint64_t BlockSize = InlineTail->Size;
-  const auto End = reinterpret_cast<const uint8_t*>(BlockBegin + BlockSize);
-  auto Data = reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
-  bool Valid = Data < End;
-  // Decodes from a copy, as a vl64 or vl64pair can read past its first byte
-  // before its size is known.
-  const auto Read = [&](auto Decode, size_t MaxSize) {
-    uint8_t Bytes[17] {};
-    memcpy(Bytes, Data, Valid ? std::min<size_t>(MaxSize, End - Data) : 0);
-    const auto Decoded = Decode(Bytes);
-    Valid = Valid && Decoded.Size <= static_cast<size_t>(End - Data);
-    Data += Valid ? Decoded.Size : 0;
-    return Decoded;
-  };
-  const auto ReadVL64 = [&](int64_t Max) {
-    const auto Integer = Read([](const uint8_t* Bytes) { return FEXCore::Utils::vl64::Decode(Bytes); }, 9).Integer;
-    Valid = Valid && Integer >= 0 && Integer <= Max;
-    return Valid ? Integer : 0;
-  };
-  const auto ReadU8 = [&]() {
-    Valid = Valid && Data < End;
-    return Valid ? *Data++ : uint8_t {};
-  };
-
-  for (uint32_t i = 0; Valid && i < InlineTail->NumberOfRIPEntries; ++i) {
-    Read([](const uint8_t* Bytes) { return FEXCore::Utils::vl64pair::Decode(Bytes); }, 17);
+  TailReader Tail {reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries),
+                   reinterpret_cast<const uint8_t*>(BlockBegin + BlockSize)};
+  Tail.SkipRIPEntries(InlineTail->NumberOfRIPEntries);
+  if (InlineTail->HasPendingVectors) {
+    Tail.ReadVL64(BlockSize / CPU::CPUBackend::MaxSpillSlotSize);
+    Tail.ReadPart();
   }
   // Each entry takes two bytes at least.
-  const int64_t Count = ReadVL64((End - Data) / 2);
-  const int64_t SpillSlotCount = ReadVL64(BlockSize / CPU::CPUBackend::MaxSpillSlotSize);
-  const uint8_t ReducedByte = ReadU8();
+  const int64_t Count = Tail.ReadVL64(Tail.Remaining() / 2);
+  const int64_t SpillSlotCount = Tail.ReadVL64(BlockSize / CPU::CPUBackend::MaxSpillSlotSize);
+  const uint8_t ReducedByte = Tail.ReadU8();
   const bool Reduced = ReducedByte == 1;
-  Valid = Valid && ReducedByte <= 1;
+  if (ReducedByte > 1) {
+    return;
+  }
 
   // Applies the changes of each entry at or before HostPC. An Unknown one in
   // force leaves the thread state as it is.
@@ -272,39 +396,39 @@ void ContextImpl::ReconstructX87State(FEXCore::Core::InternalThreadState* Thread
   uint8_t Locations[8] {};
   int64_t SpillSlots[8] {};
   uint64_t Offset {};
-  for (int64_t i = 0; Valid && i < Count; ++i) {
-    Offset += ReadVL64((BlockSize - Offset) / 4) * 4;
-    if (!Valid || HostPC < BlockBegin + Offset) {
+  for (int64_t i = 0; Tail.IsValid() && i < Count; ++i) {
+    Offset += Tail.ReadVL64((BlockSize - Offset) / 4) * 4;
+    if (!Tail.IsValid() || HostPC < BlockBegin + Offset) {
       break;
     }
     Found = true;
 
-    const uint8_t Header = ReadU8();
+    const uint8_t Header = Tail.ReadU8();
     Unknown = Header & CPU::CPUBackend::X87StackMapUnknown;
     if (Unknown) {
       continue;
     }
     Push = Header & CPU::CPUBackend::X87StackMapPush;
     if (Header & CPU::CPUBackend::X87StackMapHasValidMask) {
-      ValidMask = ReadU8();
+      ValidMask = Tail.ReadU8();
     }
     if (Header & CPU::CPUBackend::X87StackMapHasEmptyMask) {
-      EmptyMask = ReadU8();
+      EmptyMask = Tail.ReadU8();
     }
     if (Header & CPU::CPUBackend::X87StackMapHasValueMask) {
-      ValueMask = ReadU8();
+      ValueMask = Tail.ReadU8();
     }
-    const uint8_t ChangedMask = Header & CPU::CPUBackend::X87StackMapHasChangedMask ? ReadU8() : 0;
+    const uint8_t ChangedMask = Header & CPU::CPUBackend::X87StackMapHasChangedMask ? Tail.ReadU8() : 0;
     for (uint32_t Slot = 0; Slot < 8; ++Slot) {
       if (ChangedMask & (1U << Slot)) {
-        Locations[Slot] = ReadU8();
+        Locations[Slot] = Tail.ReadU8();
         if (Locations[Slot] & CPU::CPUBackend::X87StackMapInSpillSlot) {
-          SpillSlots[Slot] = ReadVL64(SpillSlotCount - 1);
+          SpillSlots[Slot] = Tail.ReadVL64(SpillSlotCount - 1);
         }
       }
     }
   }
-  if (!Valid || !Found || Unknown) {
+  if (!Tail.IsValid() || !Found || Unknown) {
     return;
   }
 
@@ -847,6 +971,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
         // A fault in ValidateCode is the instruction's fetch fault, which needs its RIP, see IsCodeValidationRead
         if (ExtendedDebugInfo || ValidatesCode || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+          Thread->OpDispatcher->RecordPendingVectors();
           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
         }
 

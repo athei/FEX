@@ -42,6 +42,7 @@ $end_info$
 #include "Common/InvalidationTracker.h"
 #include "Common/Threads.h"
 #include "Common/OvercommitTracker.h"
+#include "Common/Reservations.h"
 #include "Common/TSOHandlerConfig.h"
 #include "Common/CPUFeatures.h"
 #include "Common/Logging.h"
@@ -94,6 +95,7 @@ void* WineSyscallDispatcher;
 uint64_t WineNtContinueSyscallId;
 uint64_t WineNtAllocateVirtualMemoryExSyscallId;
 uint64_t WineNtProtectVirtualMemorySyscallId;
+uint64_t WineNtQueryVirtualMemorySyscallId;
 uint64_t WineNtRaiseExceptionSyscallId;
 
 NTSTATUS NtContinueNative(ARM64_NT_CONTEXT* NativeContext, BOOLEAN Alert);
@@ -357,6 +359,7 @@ void FillNtDllLUTs(HMODULE NtDll) {
   ExtParam.Pointer = &AddrReq;
   NtAllocateVirtualMemoryExNative(NtCurrentProcess(), reinterpret_cast<void**>(&NtDllRedirectionLUT), &AllocSize,
                                   MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE, &ExtParam, 1);
+  FEX::Windows::Reservations::Add(NtDllRedirectionLUT, AllocSize);
   for (auto It = RedirectionTableBegin; It != RedirectionTableEnd; It++) {
     NtDllRedirectionLUT[It->Source] = It->Destination;
   }
@@ -429,6 +432,8 @@ void ParseWineSyscallNumbers(HMODULE NtDll) {
       WineNtAllocateVirtualMemoryExSyscallId = CurSyscallId;
     } else if (strcmp(it->Name, "NtProtectVirtualMemory") == 0) {
       WineNtProtectVirtualMemorySyscallId = CurSyscallId;
+    } else if (strcmp(it->Name, "NtQueryVirtualMemory") == 0) {
+      WineNtQueryVirtualMemorySyscallId = CurSyscallId;
     } else if (strcmp(it->Name, "NtRaiseException") == 0) {
       WineNtRaiseExceptionSyscallId = CurSyscallId;
     }
@@ -495,6 +500,7 @@ bool InitSyscalls() {
     WineNtContinueSyscallId = GetNTSyscallNo(NtDll, "NtContinue");
     WineNtAllocateVirtualMemoryExSyscallId = GetNTSyscallNo(NtDll, "NtAllocateVirtualMemoryEx");
     WineNtProtectVirtualMemorySyscallId = GetNTSyscallNo(NtDll, "NtProtectVirtualMemory");
+    WineNtQueryVirtualMemorySyscallId = GetNTSyscallNo(NtDll, "NtQueryVirtualMemory");
     WineNtRaiseExceptionSyscallId = GetNTSyscallNo(NtDll, "NtRaiseException");
 
     // Fail if the syscall number we found is beyond the bounds
@@ -502,7 +508,7 @@ bool InitSyscalls() {
     // to happen, but failing here will make debugging easier later on.
     const uint64_t SyscallTableSize = SyscallTableEnd - SyscallTable;
     if (std::max({WineNtContinueSyscallId, WineNtAllocateVirtualMemoryExSyscallId, WineNtProtectVirtualMemorySyscallId,
-                  WineNtRaiseExceptionSyscallId}) >= SyscallTableSize) {
+                  WineNtQueryVirtualMemorySyscallId, WineNtRaiseExceptionSyscallId}) >= SyscallTableSize) {
       return false;
     }
   }
@@ -1075,6 +1081,8 @@ NTSTATUS ProcessInit() {
   CPUFeatures.emplace(*CTX);
 
   X64ReturnInstr = ::VirtualAlloc(nullptr, FEXCore::Utils::FEX_PAGE_SIZE, MEM_COMMIT | MEM_TOP_DOWN, PAGE_EXECUTE_READWRITE);
+  // The program has this address on its stack as a return address, and the page stays
+  FEX::Windows::Reservations::Remove(X64ReturnInstr);
   InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(X64ReturnInstr), FEXCore::Utils::FEX_PAGE_SIZE,
                                                           PAGE_EXECUTE_READ);
   *reinterpret_cast<uint8_t*>(X64ReturnInstr) = 0xc3;
@@ -1472,6 +1480,7 @@ void __wine_fix_memory_info(MEMORY_BASIC_INFORMATION* Info) {
     WineFixesMemoryInfo = true;
     return;
   }
+  FEX::Windows::Reservations::Hide(*Info);
   if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
     return;
   }

@@ -12,6 +12,11 @@
 #include <processenv.h>
 #include "../Allocator.h"
 #include "../Priv.h"
+#include "../Reservations.h"
+
+#ifdef _M_ARM64EC
+extern "C" NTSTATUS NtQueryVirtualMemoryNative(HANDLE, LPCVOID, MEMORY_INFORMATION_CLASS, PVOID, SIZE_T, SIZE_T*);
+#endif
 
 namespace {
 #ifdef _M_ARM64EC
@@ -42,6 +47,39 @@ MEM_ADDRESS_REQUIREMENTS MakeAddressReqs() {
   return Reqs;
 }
 #endif
+
+// Allocates memory of FEX at an address of the system's choice
+NTSTATUS AllocateOwn(void** Address, SIZE_T* Size, ULONG Type, ULONG Protect, MEM_EXTENDED_PARAMETER* Params, ULONG ParamCount) {
+#ifdef _M_ARM64EC
+  if ((Type & MEM_COMMIT) && Protect == PAGE_EXECUTE_READWRITE) {
+    // Not reserved, recorded and committed like the rest: Wine refuses to reserve JIT memory without committing it, and
+    // committing a reservation later gives ordinary memory, where Wine switches between write and execute at faults
+    const FEX::Windows::Reservations::ScopedAnnouncement Announcement {*Size};
+    const NTSTATUS Status = NtAllocateVirtualMemoryEx(NtCurrentProcess(), Address, Size, Type, Protect, Params, ParamCount);
+    if (!Status) {
+      FEX::Windows::Reservations::Add(*Address, *Size);
+    }
+    return Status;
+  }
+
+  // Committed only once it is recorded: a program that finds it committed before that reads it while FEX protects or
+  // frees it
+  NTSTATUS Status = NtAllocateVirtualMemoryEx(NtCurrentProcess(), Address, Size, (Type & ~MEM_COMMIT) | MEM_RESERVE, Protect, Params, ParamCount);
+  if (Status) {
+    return Status;
+  }
+  FEX::Windows::Reservations::Add(*Address, *Size);
+  if (Type & MEM_COMMIT) {
+    Status = NtAllocateVirtualMemory(NtCurrentProcess(), Address, 0, Size, MEM_COMMIT, Protect);
+    if (Status) {
+      ::VirtualFree(*Address, 0, MEM_RELEASE);
+    }
+  }
+  return Status;
+#else
+  return NtAllocateVirtualMemoryEx(NtCurrentProcess(), Address, Size, Type, Protect, Params, ParamCount);
+#endif
+}
 } // namespace
 
 DLLEXPORT_FUNC(void*, VirtualAlloc, (void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect)) {
@@ -54,7 +92,7 @@ DLLEXPORT_FUNC(void*, VirtualAlloc, (void* lpAddress, SIZE_T dwSize, DWORD flAll
     ExtParam.Type = MemExtendedParameterAddressRequirements;
     ExtParam.Pointer = &AddrReq;
 
-    Status = NtAllocateVirtualMemoryEx(NtCurrentProcess(), &lpAddress, &dwSize, flAllocationType, flProtect, &ExtParam, 1);
+    Status = AllocateOwn(&lpAddress, &dwSize, flAllocationType, flProtect, &ExtParam, 1);
   } else {
     Status = NtAllocateVirtualMemory(NtCurrentProcess(), &lpAddress, 0, &dwSize, flAllocationType, flProtect);
   }
@@ -67,8 +105,14 @@ DLLEXPORT_FUNC(void*, VirtualAlloc, (void* lpAddress, SIZE_T dwSize, DWORD flAll
 
 DLLEXPORT_FUNC(SIZE_T, VirtualQuery, (LPCVOID lpAddress, PMEMORY_BASIC_INFORMATION lpBuffer, SIZE_T dwLength)) {
   SIZE_T WrittenSize;
+#ifdef _M_ARM64EC
+  // Past Wine's wrapper, which reports FEX's memory as reserved, see Reservations
+  NTSTATUS Status = NtQueryVirtualMemoryNative(NtCurrentProcess(), lpAddress, MemoryBasicInformation, reinterpret_cast<void*>(lpBuffer),
+                                               dwLength, &WrittenSize);
+#else
   NTSTATUS Status =
     NtQueryVirtualMemory(NtCurrentProcess(), lpAddress, MemoryBasicInformation, reinterpret_cast<void*>(lpBuffer), dwLength, &WrittenSize);
+#endif
   if (Status) {
     SetLastError(RtlNtStatusToDosError(Status));
     return 0;
@@ -119,8 +163,11 @@ DLLEXPORT_FUNC(void*, VirtualAlloc2,
     }
     AddrReqParam->Pointer = &AddrReq;
 
-    Status = NtAllocateVirtualMemoryEx(Process ? Process : NtCurrentProcess(), &BaseAddress, &Size, AllocationType, PageProtection,
-                                       NewExtParams, NewParameterCount);
+    if (!Process || Process == NtCurrentProcess()) {
+      Status = AllocateOwn(&BaseAddress, &Size, AllocationType, PageProtection, NewExtParams, NewParameterCount);
+    } else {
+      Status = NtAllocateVirtualMemoryEx(Process, &BaseAddress, &Size, AllocationType, PageProtection, NewExtParams, NewParameterCount);
+    }
   } else {
     Status = NtAllocateVirtualMemoryEx(Process ? Process : NtCurrentProcess(), &BaseAddress, &Size, AllocationType, PageProtection,
                                        ExtendedParameters, ParameterCount);
@@ -133,6 +180,16 @@ DLLEXPORT_FUNC(void*, VirtualAlloc2,
 }
 
 DLLEXPORT_FUNC(WINBOOL, VirtualFree, (void* lpAddress, SIZE_T dwSize, DWORD dwFreeType)) {
+#ifdef _M_ARM64EC
+  if (dwFreeType == MEM_RELEASE) {
+    // Decommitted first, so that a query finds no committed memory between the removal of the record and the release.
+    // Removed before the release, as the program can have memory at this address right after it.
+    void* Base = lpAddress;
+    SIZE_T Size = 0;
+    NtFreeVirtualMemory(NtCurrentProcess(), &Base, &Size, MEM_DECOMMIT);
+    FEX::Windows::Reservations::Remove(lpAddress);
+  }
+#endif
   return WinAPIReturn(NtFreeVirtualMemory(NtCurrentProcess(), &lpAddress, &dwSize, dwFreeType));
 }
 

@@ -328,6 +328,9 @@ DIRECT_SYSCALL_WRAPPER("#NtRaiseExceptionNative", WineNtRaiseExceptionSyscallId)
 DIRECT_SYSCALL_WRAPPER("#NtAllocateVirtualMemoryExNative", WineNtAllocateVirtualMemoryExSyscallId)
 DIRECT_SYSCALL_WRAPPER("#NtProtectVirtualMemoryNative", WineNtProtectVirtualMemorySyscallId)
 
+  // The NTDLL NtQueryVirtualMemory reports FEX's own memory as reserved, see Reservations.h
+DIRECT_SYSCALL_WRAPPER("#NtQueryVirtualMemoryNative", WineNtQueryVirtualMemorySyscallId)
+
   // A replacement for the standard ARM64EC call checker that ignores any FFS patches and always redirects to a function's
   // native implementation. As the only library FEX calls into is NTDLL, this is done using a LUT generated at init time.
   // Expects the FFS address in x11, exit thunk address in x10 (unused) and it's own address in x9. Return address is in x11.

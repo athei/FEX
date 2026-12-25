@@ -469,7 +469,23 @@ private:
 
     // Assign a free register in the appropriate class.
     LOGMAN_THROW_A_FMT(Class->Available != 0, "Post-condition of spilling");
-    unsigned Reg = std::countr_zero(Class->Available);
+    uint32_t Available = Class->Available;
+
+    // FMLA adds to its destination. When the addend stays in use, the JIT copies
+    // it to the destination first. If that holds a factor, the copy goes to a
+    // temporary and the result back, so prefer a register without one.
+    if (IROp->Op == OP_VFMLA || IROp->Op == OP_VFMLS || IROp->Op == OP_VFNMLA || IROp->Op == OP_VFNMLS) {
+      for (int s = 0; s < 2; ++s) {
+        if (auto Factor = PhysicalRegister(IROp->Args[s]); Factor.AsRegClass() == ClassType) {
+          Available &= ~GetRegBits(Factor);
+        }
+      }
+      if (!Available) {
+        Available = Class->Available;
+      }
+    }
+
+    unsigned Reg = std::countr_zero(Available);
     SetReg(CodeNode, PhysicalRegister(ClassType, Reg));
   }
 };

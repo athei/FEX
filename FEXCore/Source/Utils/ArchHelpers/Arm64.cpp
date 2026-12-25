@@ -175,8 +175,56 @@ static bool StoreCAS8(uint8_t& Expected, uint8_t Val, uint64_t Addr) {
   return Atom.compare_exchange_strong(Expected, Val);
 }
 
+static std::atomic<bool> HostSupportsLSE {};
+
+void SetSupportsLSE(bool Supported) {
+  HostSupportsLSE.store(Supported, std::memory_order_relaxed);
+}
+
+/**
+ * @brief Compare-and-swap with LSE, for hosts that have it.
+ *
+ * Assembly, as a function with a target attribute is not inlined into code that is built without LSE.
+ */
+template<typename T>
+static bool StoreCASLSE(T& Expected, T Val, uint64_t Addr) {
+  T Actual = Expected;
+  if constexpr (sizeof(T) == 8) {
+    asm volatile(".arch_extension lse\n"
+                 "casal %x[Actual], %x[Val], [%[Addr]]"
+                 : [Actual] "+r"(Actual)
+                 : [Val] "r"(Val), [Addr] "r"(Addr)
+                 : "memory");
+  } else if constexpr (sizeof(T) == 4) {
+    asm volatile(".arch_extension lse\n"
+                 "casal %w[Actual], %w[Val], [%[Addr]]"
+                 : [Actual] "+r"(Actual)
+                 : [Val] "r"(Val), [Addr] "r"(Addr)
+                 : "memory");
+  } else {
+    static_assert(sizeof(T) == 1);
+    asm volatile(".arch_extension lse\n"
+                 "casalb %w[Actual], %w[Val], [%[Addr]]"
+                 : [Actual] "+r"(Actual)
+                 : [Val] "r"(Val), [Addr] "r"(Addr)
+                 : "memory");
+  }
+  const bool Stored = Actual == Expected;
+  Expected = Actual;
+  return Stored;
+}
+
+/**
+ * @brief Compare-and-swap of one half of a split atomic.
+ *
+ * Another thread can store to the bytes next to the operand all the time. Such a store makes a store-exclusive fail, without a limit
+ * on how often, so FEX's baseline of ldaxr and stlxr can take milliseconds here. LSE's instruction only fails on the value.
+ */
 template<typename T>
 static bool StoreCAS(T& Expected, T Val, uint64_t Addr) {
+  if (HostSupportsLSE.load(std::memory_order_relaxed)) {
+    return StoreCASLSE<T>(Expected, Val, Addr);
+  }
   if constexpr (sizeof(T) == 8) {
     return StoreCAS64(Expected, Val, Addr);
   } else if constexpr (sizeof(T) == 4) {
@@ -224,7 +272,7 @@ enum class SplitCASResult {
  * @param Operand Masks of the bytes that belong to the operand
  */
 template<typename T>
-static SplitCASResult StoreSplitCAS(T (&Expected)[2], const T (&Desired)[2], const T (&Operand)[2], uint64_t Addr) {
+[[gnu::always_inline]] static SplitCASResult StoreSplitCAS(T (&Expected)[2], const T (&Desired)[2], const T (&Operand)[2], uint64_t Addr) {
   const uint64_t AddrUpper = Addr + sizeof(T);
   if (!StoreSplitHalf<T>(Expected[1], Desired[1], Operand[1], AddrUpper)) {
     return SplitCASResult::Unexpected;

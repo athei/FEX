@@ -37,6 +37,11 @@ FEX_DEFAULT_VISIBILITY std::optional<int32_t> HandleUnalignedAccess(
   FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType, uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT = true);
 
 /**
+ * @brief Whether HandleUnalignedAccess can use the atomics of ARMv8.1 LSE. It does not until this is called.
+ */
+void SetSupportsLSE(bool Supported);
+
+/**
  * @brief Copies Size bytes from Src to Dst, for reads of memory that can go away at any moment, such as guest code.
  *
  * A fault in a read of Src ends the copy when the frontend's fault handler resumes it at `FaultSafeCopyResumePC`. On

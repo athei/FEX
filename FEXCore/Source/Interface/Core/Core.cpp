@@ -108,6 +108,10 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
   SupportsHardwareTSO = Features.SupportsHardwareTSO;
   UpdateAtomicTSOEmulationConfig();
 
+#ifdef ARCHITECTURE_arm64
+  FEXCore::ArchHelpers::Arm64::SetSupportsLSE(Features.SupportsAtomics);
+#endif
+
 #ifndef _WIN32
   // Check if the kernel supports getrandom().
   uint64_t Probe {};

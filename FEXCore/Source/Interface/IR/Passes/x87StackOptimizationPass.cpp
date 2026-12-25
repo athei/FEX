@@ -531,7 +531,9 @@ private:
   // A value of the X87StackMap ops that FLD m32, FLD m64 or FILD m64 converted
   // from Source, see X87StackMapSource. FixupMapSources gives the X87StackMap
   // and X87StackKeep ops Source instead if nothing else reads the conversion,
-  // so that it stays dead code, as when FST or FISTP stores Source itself.
+  // so that it stays dead code, as when FST or FISTP stores Source itself. The
+  // integer of FILD m64 is always given in reduced precision, whose 64-bit
+  // float can't hold all of its bits.
   struct MapSource {
     Ref Value;
     Ref Source;
@@ -616,7 +618,8 @@ void X87StackOptimization::FixupMapSources(const IRListView& IR, Ref BlockNode) 
         }
       }
     }
-    if (MapUses != Value->GetUses()) {
+    const bool LosesInteger = ReducedPrecisionMode && Kind == X87StackMapSourceInt64;
+    if (!LosesInteger && MapUses != Value->GetUses()) {
       continue;
     }
     for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
@@ -719,19 +722,26 @@ void X87StackOptimization::EmitUnknownMap() {
 void X87StackOptimization::EmitStackMap(bool Empty, Ref From, Ref To) {
   auto State = Empty ? MapState {} : CurrentMapState();
   auto& [Values, ValidMask, EmptyMask, SingleMask, Push] = State;
+  const auto AddSource = [&](Ref Value, Ref Source, X87StackMapSource Kind) {
+    const bool Known = std::any_of(MapSources.begin(), MapSources.end(), [&](const MapSource& S) { return S.Value == Value; });
+    if (Kind != X87StackMapSourceNone && !Known) {
+      MapSources.push_back({Value, Source, Kind});
+    }
+  };
   for (size_t i = 0; !Empty && !SlowPath && i < StackData.size; i++) {
     const auto& [Type, Member] = StackData.top(i);
     if (Type == StackSlot::VALID && Member.Source && Member.Source->Node != Member.StackDataNode) {
       const auto& Source = *Member.Source;
-      const auto Kind = Source.Integer                ? X87StackMapSourceInt64 :
-                        Source.Size == OpSize::i32Bit ? X87StackMapSourceF32 :
-                        Source.Size == OpSize::i64Bit ? X87StackMapSourceF64 :
-                                                        X87StackMapSourceNone;
-      const bool Known =
-        std::any_of(MapSources.begin(), MapSources.end(), [&](const MapSource& S) { return S.Value == Member.StackDataNode; });
-      if (Kind != X87StackMapSourceNone && !Known) {
-        MapSources.push_back({Member.StackDataNode, Source.Node, Kind});
-      }
+      AddSource(Member.StackDataNode, Source.Node,
+                Source.Integer                ? X87StackMapSourceInt64 :
+                Source.Size == OpSize::i32Bit ? X87StackMapSourceF32 :
+                Source.Size == OpSize::i64Bit ? X87StackMapSourceF64 :
+                                                X87StackMapSourceNone);
+    }
+  }
+  for (size_t i = 0; !Empty && SlowPath && i < Values.size(); i++) {
+    if (FlushValuesPending[i] && TopIntCache[i]) {
+      AddSource(TopValueCache[i], TopIntCache[i], X87StackMapSourceInt64);
     }
   }
 

@@ -4937,7 +4937,80 @@ OpDispatchBuilder::OpDispatchBuilder(FEXCore::Context::ContextImpl* ctx, FEXCore
   }
 }
 
+void OpDispatchBuilder::KeepReplacedVectors(uint32_t Replaced) {
+  for (uint32_t Mask = Replaced; Mask; Mask &= Mask - 1) {
+    // A zero has no host register
+    const uint32_t Index = std::countr_zero(Mask);
+    Replaced &= ~(RecordedVectors[Index].State == PendingVectorState::ZERO ? 1U << Index : 0);
+  }
+
+  auto IR = ViewIR();
+  Ref Cursor = GetWriteCursor();
+  for (auto It = IR.at(Cursor); Replaced; --It) {
+    const auto [Node, IROp] = It();
+    if (IROp->Op == OP_PENDINGVECTOR) {
+      // No access read this value, so it needn't stay.
+      const auto Index = IROp->C<IROp_PendingVector>()->Index;
+      Replaced &= ~(RecordedVectors[Index].Op == Node ? 1U << Index : 0);
+    }
+    // The x87 pass makes a store of StoreStackMem, and puts what it needs for that in front.
+    if (!IsMemoryAccess(IROp->Op) && IROp->Op != OP_STORESTACKMEM) {
+      continue;
+    }
+
+    // A store reads its value itself, and writes no register before it can fault.
+    if (IROp->Op == OP_STOREMEM || IROp->Op == OP_STOREMEMPAIR || IROp->Op == OP_STOREMEMTSO) {
+      for (uint32_t Mask = Replaced; Mask; Mask &= Mask - 1) {
+        const uint32_t Index = std::countr_zero(Mask);
+        const auto ID = IR.GetID(RecordedVectors[Index].Value);
+        Replaced &= ~(IROp->Args[0].ID() == ID || IROp->Args[1].ID() == ID ? 1U << Index : 0);
+      }
+    }
+
+    SetWriteCursor(Node);
+    while (Replaced) {
+      std::array<Ref, 8> Args;
+      for (auto& Arg : Args) {
+        Arg = Replaced ? RecordedVectors[std::countr_zero(Replaced)].Value : Invalid();
+        Replaced &= Replaced - 1;
+      }
+      _X87StackKeep(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6], Args[7]);
+    }
+    if (Cursor != Node) {
+      SetWriteCursor(Cursor);
+    }
+  }
+}
+
+void OpDispatchBuilder::RecordChangedVectors() {
+  const uint32_t Pending = PendingVectorMask(RegCache.Written);
+  const uint32_t Replaced = ReplacedVectors();
+  if (Replaced) {
+    KeepReplacedVectors(Replaced);
+  }
+  for (uint32_t Mask = Replaced | (Pending & ~RecordedVectorMask); Mask; Mask &= Mask - 1) {
+    const uint32_t Index = std::countr_zero(Mask);
+    const uint8_t CacheIndex = PendingVectorCacheIndex(Index);
+    auto& Recorded = RecordedVectors[Index];
+    if (!(Pending & (1U << Index))) {
+      _PendingVector(Index, PendingVectorState::STORED, Invalid());
+      RecordedVectorMask &= ~(1U << Index);
+      continue;
+    }
+
+    Recorded.Value = RegCache.Value[CacheIndex];
+    const auto Header = GetOpHeader(WrapNode(Recorded.Value));
+    const bool Zero = Header->Op == OP_LOADNAMEDVECTORCONSTANT &&
+                      Header->C<IROp_LoadNamedVectorConstant>()->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO;
+    const bool Partial = RegCache.Partial & (1ULL << CacheIndex);
+    Recorded.State = Partial ? PendingVectorState::PARTIAL : Zero ? PendingVectorState::ZERO : PendingVectorState::FULL;
+    Recorded.Op = _PendingVector(Index, Recorded.State, Recorded.State == PendingVectorState::ZERO ? Invalid() : Recorded.Value);
+    RecordedVectorMask |= 1U << Index;
+  }
+}
+
 void OpDispatchBuilder::ResetWorkingList() {
+  RecordedVectorMask = 0;
   IREmitter::ReownOrClaimBuffer();
 
   JumpTargets.clear();

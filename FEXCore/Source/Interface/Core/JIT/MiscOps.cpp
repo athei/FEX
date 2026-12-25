@@ -161,6 +161,32 @@ DEF_OP(X87StackMap) {
   X87StackMapLastUnknown = false;
 }
 
+DEF_OP(PendingVector) {
+  // metadata, see JITCodeTail
+  const auto Op = IROp->C<IR::IROp_PendingVector>();
+  const uint64_t HostOffset = GetCursorAddress<uint8_t*>() - CodeData.BlockBegin;
+
+  // The offset, the header and the location.
+  constexpr size_t MaxEntrySize = 9 + 1 + 9;
+  if (PendingVectorData.size() < PendingVectorSize + MaxEntrySize) {
+    PendingVectorData.resize(2 * PendingVectorSize + 256);
+  }
+  auto* Entry = PendingVectorData.data() + PendingVectorSize;
+  size_t Size = FEXCore::Utils::vl64::Encode(Entry, (HostOffset - PendingVectorOffset) / 4);
+  auto& Header = Entry[Size++];
+  Header = Op->Index | (FEXCore::ToUnderlying(Op->State) << PendingVectorStateShift);
+  if (!Op->Value.IsInvalid()) {
+    if (Op->Value.GetImmediate() & IR::X87StackMapSpillSlot) {
+      Header |= PendingVectorInSpillSlot << PendingVectorStateShift;
+      Size += FEXCore::Utils::vl64::Encode(&Entry[Size], Op->Value.GetImmediate() >> 9);
+    } else {
+      Entry[Size++] = GetVReg(Op->Value).Idx();
+    }
+  }
+  PendingVectorSize += Size;
+  PendingVectorOffset = HostOffset;
+}
+
 DEF_OP(Fence) {
   auto Op = IROp->C<IR::IROp_Fence>();
   switch (Op->Fence) {

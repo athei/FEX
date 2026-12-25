@@ -102,6 +102,15 @@ public:
   FEX_DEFAULT_VISIBILITY virtual void
   ReconstructX87State(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const __uint128_t* HostVRegs, uint64_t HostSP) = 0;
   /**
+   * @brief Writes the MMX registers and the upper halves of the YMM registers that the block at HostPC has not written
+   * back yet to the thread state.
+   *
+   * Only for the PC of a fault of an instruction in the block: elsewhere in an instruction, the host register of a value
+   * it replaced can hold another one. Takes the same parameters as ReconstructX87State.
+   */
+  FEX_DEFAULT_VISIBILITY virtual void
+  ReconstructPendingVectors(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const __uint128_t* HostVRegs, uint64_t HostSP) = 0;
+  /**
    * @brief Reconstructs a compacted EFLAGS from FEX's internal EFLAG representation.
    *
    * @param Thread The thread getting the state reconstructed

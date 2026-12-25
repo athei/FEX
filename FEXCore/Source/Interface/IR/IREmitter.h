@@ -350,6 +350,56 @@ public:
     return IROp->Op == OP_VCMPEQ && IROp->Args[0].ID() == IROp->Args[1].ID();
   }
 
+  // Whether an op accesses guest memory, so that it can fault.
+  static bool IsMemoryAccess(IROps Op) {
+    switch (Op) {
+    case OP_LOADMEM:
+    case OP_LOADMEMTSO:
+    case OP_LOADMEMPAIR:
+    case OP_LOADMEMX87SVEOPTPREDICATE:
+    case OP_STOREMEM:
+    case OP_STOREMEMTSO:
+    case OP_STOREMEMPAIR:
+    case OP_STOREMEMX87SVEOPTPREDICATE:
+    case OP_X87STORESINGLE:
+    case OP_VLOADVECTORMASKED:
+    case OP_VSTOREVECTORMASKED:
+    case OP_VLOADVECTORGATHERMASKED:
+    case OP_VLOADVECTORGATHERMASKEDQPS:
+    case OP_VLOADVECTORELEMENT:
+    case OP_VSTOREVECTORELEMENT:
+    case OP_VBROADCASTFROMMEM:
+    case OP_VLOADNONTEMPORAL:
+    case OP_VSTORENONTEMPORAL:
+    case OP_VSTORENONTEMPORALPAIR:
+    case OP_MEMSET:
+    case OP_MEMCPY:
+    case OP_CAS:
+    case OP_CASPAIR:
+    case OP_ATOMICSWAP:
+    case OP_ATOMICFETCHADD:
+    case OP_ATOMICFETCHSUB:
+    case OP_ATOMICFETCHAND:
+    case OP_ATOMICFETCHCLR:
+    case OP_ATOMICFETCHOR:
+    case OP_ATOMICFETCHXOR:
+    case OP_ATOMICFETCHNEG:
+    case OP_F80BCDLOAD:
+    case OP_F80BCDSTORE:
+    case OP_PUSH:
+    case OP_PUSHTWO:
+    case OP_POP:
+    case OP_POPTWO:
+    case OP_CACHELINECLEAR:
+    case OP_CACHELINECLEAN:
+    case OP_CACHELINEZERO:
+    case OP_MONOBACKPATCHERWRITE:
+    // Reads the guest code under full SMC checks, see IsCodeValidationRead.
+    case OP_VALIDATECODE: return true;
+    default: return false;
+    }
+  }
+
   // Returns true if the value is a load of register Reg of class Class.
   bool IsValueLoadRegister(OrderedNodeWrapper ssa, RegClass Class, uint32_t Reg) const {
     auto RealNode = ssa.GetNode(DualListData.ListBegin());

@@ -940,6 +940,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   X87StackMapLast = {};
   X87StackMapLastUnknown = false;
   X87StackMapReduced = false;
+  PendingVectorSize = 0;
+  PendingVectorOffset = 0;
   // A restart inside a block with X87PC ops skips the reset at the end of that block.
   X87PCCopyStart = nullptr;
 
@@ -1267,6 +1269,14 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       CurrentPCOffset = GuestOpcode.HostEntryOffset;
       CurrentRIPOffset = GuestOpcode.GuestEntryOffset;
     }
+  }
+
+  if (PendingVectorSize) {
+    JITBlockTail.HasPendingVectors = true;
+    JITRIPEntriesLocation += FEXCore::Utils::vl64::Encode(JITRIPEntriesLocation, SpillSlots);
+    JITRIPEntriesLocation += FEXCore::Utils::vl64::Encode(JITRIPEntriesLocation, PendingVectorSize);
+    memcpy(JITRIPEntriesLocation, PendingVectorData.data(), PendingVectorSize);
+    JITRIPEntriesLocation += PendingVectorSize;
   }
 
   if (X87StackMapCount) {

@@ -1285,9 +1285,22 @@ public:
     _StoreContext(Size, Class, Value, Offset);
   }
 
+  // Tells ReconstructPendingVectors where the MMX registers and the upper halves of the YMM registers are that this block
+  // has not written to the context yet. Only an instruction that can fault needs it, before it starts. Most blocks write
+  // none of them, so the test for that is inline.
+  void RecordPendingVectors() {
+    if (RecordedVectorMask || (RegCache.Written & PendingVectorCacheMask)) {
+      RecordChangedVectors();
+    }
+  }
+
   void FlushRegisterCache(bool SRAOnly = false, bool MMXOnly = false) {
     // At block boundaries, fix up the carry flag.
     if (!SRAOnly) {
+      if (RecordedVectorMask) {
+        KeepReplacedVectors(ReplacedVectors());
+      }
+
       RectifyCarryInvert(CFInvertedABI);
 
       // Also we can't trust the LastDef or PrevDef arrays accross block boundaries, so clear them as well.
@@ -1407,6 +1420,11 @@ public:
     RegCache.Written &= ~(Mask | KeepCachedMask);
     RegCache.Cached &= ~Mask;
     RegCache.Partial &= ~Mask;
+
+    if (!SRAOnly && (RecordedVectorMask & (MMXOnly ? 0xffU : ~0U))) {
+      _PendingVector(0, MMXOnly ? IR::PendingVectorState::MMX_STORED : IR::PendingVectorState::ALL_STORED, Invalid());
+      RecordedVectorMask &= MMXOnly ? ~0xffU : 0;
+    }
   }
 
   IR::OpSize GetGPROpSize() const {
@@ -2194,6 +2212,43 @@ private:
     // The index of the current instruction in the current block.
     uint32_t Index;
   } RegCache {};
+
+  // The last PendingVector op of each register, with its value, for those in RecordedVectorMask.
+  struct RecordedVector {
+    Ref Value;
+    Ref Op;
+    IR::PendingVectorState State;
+  };
+  std::array<RecordedVector, IR::PendingVectorCount> RecordedVectors {};
+  uint32_t RecordedVectorMask {};
+
+  // The registers of the cache that PendingVector ops are for.
+  static constexpr uint64_t PendingVectorCacheMask = (0xffULL << MM0Index) | (0xffffULL << AVXHigh0Index);
+
+  // Register i of a PendingVector op is bit i of the result.
+  static uint32_t PendingVectorMask(uint64_t CacheMask) {
+    return ((CacheMask >> MM0Index) & 0xff) | (static_cast<uint32_t>(CacheMask >> AVXHigh0Index) << 8);
+  }
+  static uint8_t PendingVectorCacheIndex(uint32_t Index) {
+    return Index < 8 ? MM0Index + Index : AVXHigh0Index + Index - 8;
+  }
+
+  // Records the registers that have another value than their last PendingVector op, or were written back since.
+  void RecordChangedVectors();
+
+  // The recorded registers that have another value in the cache now, or none.
+  uint32_t ReplacedVectors() const {
+    uint32_t Replaced = RecordedVectorMask;
+    for (uint32_t Mask = Replaced & PendingVectorMask(RegCache.Written); Mask; Mask &= Mask - 1) {
+      const uint32_t Index = std::countr_zero(Mask);
+      Replaced &= ~(RegCache.Value[PendingVectorCacheIndex(Index)] == RecordedVectors[Index].Value ? 1U << Index : 0);
+    }
+    return Replaced;
+  }
+
+  // The value of a replaced register must stay readable up to the last access that can fault, and only up to there, so
+  // that an op after it can reuse the host register.
+  void KeepReplacedVectors(uint32_t Replaced);
 
   void InvalidateReg(uint8_t Index) {
     uint64_t Bit = (1ull << (uint64_t)Index);

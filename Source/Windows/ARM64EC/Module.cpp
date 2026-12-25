@@ -740,6 +740,7 @@ static void ReconstructThreadState(FEXCore::Core::InternalThreadState* Thread, A
 
   State.rip = CTX->RestoreRIPFromHostPC(Thread, Context.Pc);
   CTX->ReconstructX87State(Thread, Context.Pc, reinterpret_cast<const __uint128_t*>(Context.V), Context.Sp);
+  CTX->ReconstructPendingVectors(Thread, Context.Pc, reinterpret_cast<const __uint128_t*>(Context.V), Context.Sp);
 
   // Spill all SRA GPRs
   for (size_t i = 0; i < Config.SRAGPRCount; i++) {

@@ -758,7 +758,22 @@ DEF_OP(LoadMemPair) {
     switch (IROp->Size) {
     case IR::OpSize::i32Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.S(), Dst2.S(), Addr, Op->Offset); break;
     case IR::OpSize::i64Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.D(), Dst2.D(), Addr, Op->Offset); break;
-    case IR::OpSize::i128Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.Q(), Dst2.Q(), Addr, Op->Offset); break;
+    case IR::OpSize::i128Bit: {
+      const auto IsFixed = [](IR::OrderedNodeWrapper Value) {
+        return IR::PhysicalRegister(Value).AsRegClass() == IR::RegClass::FPRFixed;
+      };
+
+      if (!IsFixed(Op->OutValue1) || IsFixed(Op->OutValue2)) {
+        ldp<ARMEmitter::IndexType::OFFSET>(Dst1.Q(), Dst2.Q(), Addr, Op->Offset);
+        break;
+      }
+
+      // A YMM load with its low half in the guest's XMM register. An ldp whose second access faults has already written
+      // the first register, and the guest's handler has to see the old value there.
+      ldp<ARMEmitter::IndexType::OFFSET>(VTMP1.Q(), Dst2.Q(), Addr, Op->Offset);
+      mov(Dst1.Q(), VTMP1.Q());
+      break;
+    }
     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemPair size: {}", IROp->Size); break;
     }
   }

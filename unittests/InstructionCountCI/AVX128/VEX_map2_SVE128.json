@@ -49,7 +49,7 @@
       ]
     },
     "vmaskmovps ymm0, ymm1, [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 2 0b01 0x2c 256-bit"
       ],
@@ -57,9 +57,10 @@
         "ldr q2, [x28, #208]",
         "mrs x20, nzcv",
         "cmplt p0.s, p6/z, z17.s, #0",
-        "ld1w {z16.s}, p0/z, [x4]",
+        "ld1w {z3.s}, p0/z, [x4]",
         "cmplt p0.s, p6/z, z2.s, #0",
         "ld1w {z2.s}, p0/z, [x4, #1, mul vl]",
+        "mov v16.16b, v3.16b",
         "msr nzcv, x20",
         "str q2, [x28, #192]"
       ]
@@ -78,7 +79,7 @@
       ]
     },
     "vmaskmovpd ymm0, ymm1, [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 2 0b01 0x2d 256-bit"
       ],
@@ -86,9 +87,10 @@
         "ldr q2, [x28, #208]",
         "mrs x20, nzcv",
         "cmplt p0.d, p6/z, z17.d, #0",
-        "ld1d {z16.d}, p0/z, [x4]",
+        "ld1d {z3.d}, p0/z, [x4]",
         "cmplt p0.d, p6/z, z2.d, #0",
         "ld1d {z2.d}, p0/z, [x4, #1, mul vl]",
+        "mov v16.16b, v3.16b",
         "msr nzcv, x20",
         "str q2, [x28, #192]"
       ]

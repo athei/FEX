@@ -1056,53 +1056,60 @@
       ]
     },
     "vmovdqu ymm7,yword [rsi+0x60]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
-        "ldp q23, q2, [x10, #96]",
+        "ldp q0, q2, [x10, #96]",
+        "mov v23.16b, v0.16b",
         "str q2, [x28, #304]"
       ]
     },
     "vmovdqu ymm7,yword [rsi+0x120]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
-        "ldp q23, q2, [x10, #288]",
+        "ldp q0, q2, [x10, #288]",
+        "mov v23.16b, v0.16b",
         "str q2, [x28, #304]"
       ]
     },
     "vmovdqu ymm7,yword [rsi-0x60]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
-        "ldp q23, q2, [x10, #-96]",
+        "ldp q0, q2, [x10, #-96]",
+        "mov v23.16b, v0.16b",
         "str q2, [x28, #304]"
       ]
     },
     "vmovdqu ymm7,yword [rsi-0x400]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
-        "ldp q23, q2, [x10, #-1024]",
+        "ldp q0, q2, [x10, #-1024]",
+        "mov v23.16b, v0.16b",
         "str q2, [x28, #304]"
       ]
     },
     "vmovdqu ymm7,yword [rsi-0x420]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 4,
       "ExpectedArm64ASM": [
         "sub x20, x10, #0x420 (1056)",
-        "ldp q23, q2, [x20]",
+        "ldp q0, q2, [x20]",
+        "mov v23.16b, v0.16b",
         "str q2, [x28, #304]"
       ]
     },
     "vmovdqu ymm7,yword [rsi+0x3d0]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
-        "ldp q23, q2, [x10, #976]",
+        "ldp q0, q2, [x10, #976]",
+        "mov v23.16b, v0.16b",
         "str q2, [x28, #304]"
       ]
     },
     "vmovdqu ymm7,yword [rsi+0x400]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 4,
       "ExpectedArm64ASM": [
         "add x20, x10, #0x400 (1024)",
-        "ldp q23, q2, [x20]",
+        "ldp q0, q2, [x20]",
+        "mov v23.16b, v0.16b",
         "str q2, [x28, #304]"
       ]
     },

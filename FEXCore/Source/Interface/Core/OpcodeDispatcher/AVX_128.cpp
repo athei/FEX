@@ -1634,6 +1634,8 @@ void OpDispatchBuilder::AVX128_VMASKMOVImpl(OpcodeArgs, IR::OpSize ElementSize, 
       Result.High = LoadZeroVector(OpSize::i128Bit);
     } else {
       Result.High = _VLoadVectorMasked(OpSize::i128Bit, ElementSize, Mask.High, Address, _InlineConstant(16), MemOffsetType::SXTX, 1);
+      // Keeps the first load out of the guest's XMM register, which must not change if the second one faults
+      Result.Low = _VMov(OpSize::i128Bit, Result.Low);
     }
     AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
   }

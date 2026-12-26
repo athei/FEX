@@ -2878,10 +2878,13 @@ private:
     AddressMode HighA = A;
     HighA.Offset += 16;
 
-    return {
-      .Low = _LoadMemAutoTSO(Class, Size, A, Align),
-      .High = _LoadMemAutoTSO(Class, Size, HighA, Align),
-    };
+    Ref Low = _LoadMemAutoTSO(Class, Size, A, Align);
+    Ref High = _LoadMemAutoTSO(Class, Size, HighA, Align);
+    if (Class == RegClass::FPR) {
+      // Keeps the first load out of the guest's XMM register, which must not change if the second one faults
+      Low = _VMov(Size, Low);
+    }
+    return {.Low = Low, .High = High};
   }
   RefPair _LoadMemPairFPRAutoTSO(OpSize Size, const AddressMode& A, OpSize Align = OpSize::i8Bit) {
     return _LoadMemPairAutoTSO(RegClass::FPR, Size, A, Align);

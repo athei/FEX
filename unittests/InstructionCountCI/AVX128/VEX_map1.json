@@ -47,12 +47,13 @@
       ]
     },
     "vmovups ymm0, [rax]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 1 0b00 0x10 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldp q16, q2, [x4]",
+        "ldp q0, q2, [x4]",
+        "mov v16.16b, v0.16b",
         "str q2, [x28, #192]"
       ]
     },
@@ -87,12 +88,13 @@
       ]
     },
     "vmovupd ymm0, [rax]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 1 0b01 0x10 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldp q16, q2, [x4]",
+        "ldp q0, q2, [x4]",
+        "mov v16.16b, v0.16b",
         "str q2, [x28, #192]"
       ]
     },
@@ -2415,12 +2417,13 @@
       ]
     },
     "vmovaps ymm0, [rax]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 1 0b00 0x28 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldp q16, q2, [x4]",
+        "ldp q0, q2, [x4]",
+        "mov v16.16b, v0.16b",
         "str q2, [x28, #192]"
       ]
     },
@@ -2456,12 +2459,13 @@
       ]
     },
     "vmovapd ymm0, [rax]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 1 0b01 0x28 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldp q16, q2, [x4]",
+        "ldp q0, q2, [x4]",
+        "mov v16.16b, v0.16b",
         "str q2, [x28, #192]"
       ]
     },
@@ -3891,12 +3895,13 @@
       ]
     },
     "vmovdqa ymm0, [rax]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 1 0b01 0x7f 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldp q16, q2, [x4]",
+        "ldp q0, q2, [x4]",
+        "mov v16.16b, v0.16b",
         "str q2, [x28, #192]"
       ]
     },
@@ -3911,12 +3916,13 @@
       ]
     },
     "vmovdqu ymm0, [rax]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 1 0b10 0x7f 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldp q16, q2, [x4]",
+        "ldp q0, q2, [x4]",
+        "mov v16.16b, v0.16b",
         "str q2, [x28, #192]"
       ]
     },
@@ -5025,12 +5031,13 @@
       ]
     },
     "vlddqu ymm0, [rax]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 1 0b11 0xf0 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldp q16, q2, [x4]",
+        "ldp q0, q2, [x4]",
+        "mov v16.16b, v0.16b",
         "str q2, [x28, #192]"
       ]
     },

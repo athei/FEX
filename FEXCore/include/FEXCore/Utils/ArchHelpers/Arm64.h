@@ -37,6 +37,23 @@ FEX_DEFAULT_VISIBILITY std::optional<int32_t> HandleUnalignedAccess(
   FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType, uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT = true);
 
 /**
+ * @brief The guest memory that HandleUnalignedAccess accesses itself for an instruction.
+ */
+struct UnalignedOperand {
+  uint64_t Address;
+  uint32_t Size;
+  /// False for a plain load. An atomic that stores depending on what it reads counts as a write, as on x86.
+  bool IsWrite;
+};
+
+/**
+ * @brief Returns the operand of the instruction, or nothing if HandleUnalignedAccess only patches it or doesn't handle it.
+ *
+ * Takes the same GPRs and IsJIT as HandleUnalignedAccess.
+ */
+FEX_DEFAULT_VISIBILITY std::optional<UnalignedOperand> GetUnalignedOperand(uint32_t Instr, const uint64_t* GPRs, bool IsJIT);
+
+/**
  * @brief Whether HandleUnalignedAccess can use the atomics of ARMv8.1 LSE. It does not until this is called.
  */
 void SetSupportsLSE(bool Supported);

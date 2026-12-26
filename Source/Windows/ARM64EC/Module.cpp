@@ -44,6 +44,7 @@ $end_info$
 #include "Common/OvercommitTracker.h"
 #include "Common/Reservations.h"
 #include "Common/TSOHandlerConfig.h"
+#include "Common/UnalignedAccess.h"
 #include "Common/CPUFeatures.h"
 #include "Common/Logging.h"
 #include "Common/Module.h"
@@ -164,6 +165,7 @@ struct FrontendThreadData {
   bool HoldsCodeLock {};
   FEX::Windows::InvalidationTracker::FaultRetry LastFetchRetry {};
   FEX::Windows::InvalidationTracker::FaultRetry LastWriteRetry {};
+  FEX::Windows::UnalignedAccess UnalignedAccess {};
   FEX::Windows::X87Context::Copy X87Registers {};
   // The untracked write of an NtReadFile or NtWriteVirtualMemory in progress, see BTCpu64NotifyReadFile and
   // __wine_notify_memory_write
@@ -573,11 +575,12 @@ struct alignas(16) KiUserExceptionDispatcherStackLayout {
   uint64_t Redzone[2];
 };
 
-static bool HandleUnalignedAccess(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT& Context, bool IsJIT) {
+// If the access faults, Exception becomes the exception to raise for it, see UnalignedAccess::Handle
+static bool HandleUnalignedAccess(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT& Context, EXCEPTION_RECORD& Exception, bool IsJIT) {
   auto Thread = CPUArea.ThreadState();
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
-  const auto Result =
-    FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context.Pc, &Context.X0, IsJIT);
+  const auto Result = GetFrontendThreadData(Thread)->UnalignedAccess.Handle(*CTX, Thread, HandlerConfig->GetUnalignedHandlerType(),
+                                                                            Context.Pc, &Context.X0, IsJIT, Exception);
   Context.Pc += Result.value_or(0);
   return Result.has_value();
 }
@@ -1246,8 +1249,12 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     }
   }
 
+  if (GetFrontendThreadData(Thread)->UnalignedAccess.HandleFault(*Exception, NativeContext->Pc, NativeContext->Sp)) {
+    return true;
+  }
+
   bool IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
-  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Exception::HandleUnalignedAccess(CPUArea, *NativeContext, IsJIT)) {
+  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Exception::HandleUnalignedAccess(CPUArea, *NativeContext, *Exception, IsJIT)) {
     LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", NativeContext->Pc);
     return true;
   }
@@ -1259,8 +1266,6 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
 
   if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
     LogMan::Msg::DFmt("Passing through exception");
-    // A fault in the emulation of a split lock comes here too, and the guest doesn't have to come back to it
-    CTX->AbandonSplitLock();
     return false;
   }
 

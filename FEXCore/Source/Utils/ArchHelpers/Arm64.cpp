@@ -1992,6 +1992,41 @@ static uint64_t HandleAtomicLoadstoreExclusive(uintptr_t ProgramCounter, uint64_
   return NumInstructionsToSkip * 4;
 }
 
+std::optional<UnalignedOperand> GetUnalignedOperand(uint32_t Instr, const uint64_t* GPRs, bool IsJIT) {
+  const uint64_t Address = GPRs[GetRnReg(Instr)];
+  const uint32_t Size = 1U << (Instr >> 30);
+  const uint32_t PairSize = (Instr & (1U << 30)) ? 16 : 8;
+
+  if ((Instr & CASPAL_MASK) == CASPAL_INST) {
+    return UnalignedOperand {Address, PairSize, true};
+  } else if ((Instr & CASAL_MASK) == CASAL_INST) {
+    return UnalignedOperand {Address, Size, true};
+  } else if ((Instr & LDAXR_MASK) == LDAXR_INST) {
+    // The JIT only has these in its read-modify-write loops, which are handled as a whole
+    return UnalignedOperand {Address, Size, IsJIT};
+  } else if (IsJIT && (Instr & LDAXP_MASK) == LDAXP_INST) {
+    // Only those of 32-bit pairs are read-modify-write loops
+    return UnalignedOperand {Address, PairSize, PairSize == 8};
+  } else if ((Instr & LDAXR_MASK) == LDAR_INST || (Instr & LDAXR_MASK) == LDAPR_INST) {
+    // This mask has a partial overlap with ATOMIC_MEM_INST so we need to check this first.
+    return IsJIT ? std::nullopt : std::optional(UnalignedOperand {Address, Size, false});
+  } else if ((Instr & ATOMIC_MEM_MASK) == ATOMIC_MEM_INST) {
+    return UnalignedOperand {Address, Size, true};
+  }
+
+  if (IsJIT) {
+    return std::nullopt;
+  }
+
+  if ((Instr & LDAXR_MASK) == STLR_INST || (Instr & STLXR_MASK) == STLXR_INST) {
+    return UnalignedOperand {Address, Size, true};
+  } else if ((Instr & RCPC2_MASK) == LDAPUR_INST || (Instr & RCPC2_MASK) == STLUR_INST) {
+    const int32_t Offset = static_cast<int32_t>(Instr) << 11 >> 23;
+    return UnalignedOperand {Address + Offset, Size, (Instr & RCPC2_MASK) == STLUR_INST};
+  }
+  return std::nullopt;
+}
+
 [[nodiscard]]
 std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType,
                                              uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT) {

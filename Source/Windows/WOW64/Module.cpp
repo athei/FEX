@@ -40,6 +40,7 @@ $end_info$
 #include "Common/Config.h"
 #include "Common/Exception.h"
 #include "Common/TSOHandlerConfig.h"
+#include "Common/UnalignedAccess.h"
 #include "Common/ImageTracker.h"
 #include "Common/InvalidationTracker.h"
 #include "Common/Threads.h"
@@ -128,6 +129,7 @@ struct FrontendThreadData {
   bool HoldsCodeLock {};
   FEX::Windows::InvalidationTracker::FaultRetry LastFetchRetry {};
   FEX::Windows::InvalidationTracker::FaultRetry LastWriteRetry {};
+  FEX::Windows::UnalignedAccess UnalignedAccess {};
   FEX::Windows::X87Context::Copy X87Registers {};
   // The untracked write of an NtWriteVirtualMemory in progress, see __wine_notify_memory_write
   bool InUntrackedWrite {};
@@ -732,14 +734,15 @@ WOW64_CONTEXT* ReconstructWowContext(CONTEXT* Context) {
 
 static std::optional<FEX::Windows::TSOHandlerConfig> HandlerConfig;
 
-bool HandleUnalignedAccess(CONTEXT* Context) {
+// If the access faults, Exception becomes the exception to raise for it, see UnalignedAccess::Handle
+bool HandleUnalignedAccess(CONTEXT* Context, EXCEPTION_RECORD& Exception) {
   auto Thread = GetTLS().ThreadState();
   if (!Thread->CTX->IsAddressInCodeBuffer(Thread, Context->Pc)) {
     return false;
   }
 
-  const auto Result =
-    FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context->Pc, &Context->X0);
+  const auto Result = GetFrontendThreadData(Thread)->UnalignedAccess.Handle(*CTX, Thread, HandlerConfig->GetUnalignedHandlerType(),
+                                                                            Context->Pc, &Context->X0, true, Exception);
   Context->Pc += Result.value_or(0);
   return Result.has_value();
 }
@@ -1496,9 +1499,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     NtTerminateProcess(NtCurrentProcess(), 0x42);
   }
 
+  if (auto* FrontendData = GetFrontendThreadData(Thread);
+      FrontendData && FrontendData->UnalignedAccess.HandleFault(*Exception, Context->Pc, Context->Sp)) {
+    return true;
+  }
+
   if (!IsAddressInJit(Context->Pc)) {
-    // A fault in the emulation of a split lock comes here too, and the guest doesn't have to come back to it
-    CTX->AbandonSplitLock();
     return false;
   }
 
@@ -1508,7 +1514,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   }
 
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
-  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Context::HandleUnalignedAccess(Context)) {
+  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Context::HandleUnalignedAccess(Context, *Exception)) {
     LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", Context->Pc);
     return true;
   }

@@ -7,6 +7,10 @@
 #include "CRT.h"
 
 extern "C" {
+// See ThreadHeaps.c
+void* FEXGetThreadHeap();
+void FEXReleaseStoppedThreadHeap(void* StoppedHeap);
+
 __attribute__((section(".CRT$FEXA"))) void (*FEXA)() = nullptr;
 __attribute__((section(".CRT$FEXZ"))) void (*FEXZ)() = nullptr;
 __attribute__((section(".CRT$XIA"))) void (*XIA)() = nullptr;
@@ -64,5 +68,13 @@ void InitCRTThread() {
 void DeinitCRTThread() {
   RunFuncArray(&XLA, &XLZ, nullptr, DLL_THREAD_DETACH, nullptr);
   rpmalloc_thread_finalize();
+}
+
+void* GetThreadHeap() {
+  return FEXGetThreadHeap();
+}
+
+void ReleaseStoppedThreadHeap(void* Heap) {
+  FEXReleaseStoppedThreadHeap(Heap);
 }
 } // namespace FEX::Windows

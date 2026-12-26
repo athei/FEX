@@ -383,6 +383,15 @@ endif()
 if (ENABLE_FEX_ALLOCATOR)
   # The rpmalloc subproject that all FEXCore fextl objects allocate through.
   add_subdirectory(External/rpmalloc/)
+  if (MINGW)
+    # ThreadHeaps.c includes rpmalloc.c and uses its internals. Check that it still fits when this hash changes.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/External/rpmalloc/rpmalloc/rpmalloc.c")
+    file(SHA256 "${CMAKE_SOURCE_DIR}/External/rpmalloc/rpmalloc/rpmalloc.c" RPMALLOC_HASH)
+    if (NOT RPMALLOC_HASH STREQUAL "c464071e8563bf71892c01f3f041060167aeda05b0d11eab4b751fab9e838ff9")
+      message(FATAL_ERROR "rpmalloc.c has changed. Check Source/Windows/Common/CRT/ThreadHeaps.c against it, then update its hash here.")
+    endif()
+    set_target_properties(rpmalloc PROPERTIES SOURCES "${CMAKE_SOURCE_DIR}/Source/Windows/Common/CRT/ThreadHeaps.c")
+  endif()
 elseif (NOT MINGW)
   message (STATUS
     " FEX allocator is disabled!\n"

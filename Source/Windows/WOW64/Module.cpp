@@ -130,6 +130,8 @@ struct FrontendThreadData {
   FEX::Windows::InvalidationTracker::FaultRetry LastFetchRetry {};
   FEX::Windows::InvalidationTracker::FaultRetry LastWriteRetry {};
   FEX::Windows::UnalignedAccess UnalignedAccess {};
+  // For the thread that terminates this one
+  void* Heap {FEX::Windows::GetThreadHeap()};
   FEX::Windows::X87Context::Copy X87Registers {};
   // The untracked write of an NtWriteVirtualMemory in progress, see __wine_notify_memory_write
   bool InUntrackedWrite {};
@@ -1284,13 +1286,16 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
   bool Self = ThreadTID == GetCurrentThreadId();
   // Set for a thread that another process has terminated. It can still be ending, or its TEB belong to a new thread by now.
   bool Ended = false;
+  // Set for another thread that is stopped until it is killed
+  bool Stopped = false;
   if (!Self) {
     CONTEXT TmpContext;
     // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
-    Ended = RtlWow64SuspendThread(*ThreadDup, NULL) == STATUS_ACCESS_DENIED;
+    const NTSTATUS SuspendStatus = RtlWow64SuspendThread(*ThreadDup, NULL);
+    Ended = SuspendStatus == STATUS_ACCESS_DENIED;
     // This will wait for the thread to be suspended
     TmpContext.ContextFlags = CONTEXT_CONTROL;
-    NtGetContextThread(*ThreadDup, &TmpContext);
+    Stopped = NT_SUCCESS(NtGetContextThread(*ThreadDup, &TmpContext)) && NT_SUCCESS(SuspendStatus);
 
     // The target may be terminating the process, which it claimed before taking any FEX lock. It kills this thread, so
     // let it go on and wait for that, and try again if the termination fails.
@@ -1370,6 +1375,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
     if (const auto* FrontendData = GetFrontendThreadData(ThreadState); FrontendData->InUntrackedWrite) {
       InvalidationTracker->EndUntrackedWrite(FrontendData->UntrackedWriteAddress, FrontendData->UntrackedWriteSize);
     }
+    void* const Heap = GetFrontendThreadData(ThreadState)->Heap;
     delete GetFrontendThreadData(ThreadState);
 
     // GDT and LDT are mirrored, only free one.
@@ -1377,6 +1383,9 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
 
     FEX::Windows::CallRetStack::DestroyThread(ThreadState);
     CTX->DestroyThread(ThreadState);
+    if (Stopped) {
+      FEX::Windows::ReleaseStoppedThreadHeap(Heap);
+    }
   }
   if (Self) {
     FEX::Windows::DeinitCRTThread();

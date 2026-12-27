@@ -74,7 +74,8 @@ public:
   Decoder(FEXCore::Core::InternalThreadState* Thread);
   bool CheckIfCacheable(FEXCore::Core::InternalThreadState&, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst);
 
-  void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst);
+  // With KeepsCode, GetDecodedCode can be used afterwards
+  void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool KeepsCode = false);
   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);
 
   const DecodedBlockInformation* GetDecodedBlockInfo() const {
@@ -111,6 +112,16 @@ public:
   // Whether Code, a copy of the guest's memory at Address, holds what the decoder read of each instruction it decoded
   // at Address. An instruction it didn't keep, see FetchedInst, lies in a range the guest can't write to.
   bool InstMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code);
+
+  // The guest memory of the instructions the decoder decoded, by address, and the bytes it read there one after the other.
+  // Nothing if the decoded code isn't a function of them: an instruction couldn't be decoded or fetched, checks itself as
+  // it runs, or was read twice with a write in between. The two null bytes that end a block aren't in it: the block only
+  // ends there, and what follows is looked up when it runs.
+  struct DecodedCode {
+    fextl::vector<std::pair<uint64_t, uint64_t>> Ranges;
+    fextl::vector<uint8_t> Bytes;
+  };
+  std::optional<DecodedCode> GetDecodedCode();
 
 private:
   // To pass any information from instruction prefixes
@@ -229,7 +240,7 @@ private:
 
   // An instruction and what the decoder read of it. The decoder reads each byte it decodes from once, so the decoded
   // instruction is a function of Bytes alone. Kept for each instruction with a byte in a range the guest can write to,
-  // which is Writable, and while the disk cache is written for all of them.
+  // which is Writable, and while the disk cache is written or for KeepsCode for all of them.
   struct FetchedInst {
     uint64_t Address;
     uint8_t Size;
@@ -239,6 +250,8 @@ private:
   fextl::vector<FetchedInst> FetchedInsts;
   // Whether FetchedInsts is sorted by Address, see InstMatchesDecoded
   bool FetchedInstsSorted {};
+  // Whether it gets all instructions, for GetDecodedCode
+  bool KeepsCode {};
 
   // This is for multiblock data tracking
   uint64_t EntryPoint {};

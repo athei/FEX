@@ -59,6 +59,8 @@ namespace CPU {
       size_t Size;
       // Offset of BlockBegin from the start of the CodeBuffer it lives in
       uint64_t HostCodeOffset;
+      // Whether a direct branch goes to ARM64EC code
+      bool HasECExit {};
     };
 
     // Header that can live at the start of a JIT block.

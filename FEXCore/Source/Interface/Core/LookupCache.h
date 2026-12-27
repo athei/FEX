@@ -7,6 +7,7 @@
 #include <FEXCore/Utils/WritePriorityMutex.h>
 
 #include <FEXCore/fextl/map.h>
+#include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/memory_resource.h>
 #include <FEXCore/fextl/robin_map.h>
 #include <FEXCore/fextl/robin_set.h>
@@ -18,8 +19,42 @@
 #include <stddef.h>
 #include <utility>
 #include <mutex>
+#include <xxhash.h>
 
 namespace FEXCore {
+/**
+ * A block that is mapped again after a write or a protect dropped it, if all it was compiled from is as it was.
+ *
+ * Mods write bytes into the same code every frame that are there already, or only change its protection. The code buffer
+ * never reuses the space of a dropped block, so compiling the blocks of the page again each time fills it, and a full
+ * buffer drops all code at once. A block is kept when it is compiled after a drop, so code that is never dropped costs
+ * nothing. Its host code stays where it is until the code buffer goes, and the block goes with that.
+ *
+ * Mapping it takes the steps of a compile, with the code invalidation mutex held shared from before the first of them:
+ * ask whether the pages are executable, which has to come before any read, trap the writes to them, compare the guest's
+ * code, map it. A write before the trap is seen by the comparison. One after it faults and drops the block once the
+ * mutex is free. A protect, free or unmap by this process holds the mutex exclusively from before its syscall until it
+ * has dropped the blocks, or keeps the section out of the executable ranges meanwhile. So mapping is over before it, and
+ * the block is dropped, or starts after it, and finds the pages as they are then. A change by another process waits for
+ * nothing and is seen as late as by a compile.
+ *
+ * A drop severs the links to the block and takes it out of the map and the L1 and L2 caches of every thread, and
+ * ExitFunctionLink only links to a block that is mapped. A call-return stack is only cleared if its thread has a block of
+ * the page in its own caches, so a thread that got there by a link of another one can return into dropped code. That is
+ * so for every dropped block, kept or not. The links from the block stay in BlockLinks while it is dropped, so they are
+ * severed with their targets.
+ */
+struct KeptBlock {
+  // Guest and host addresses
+  fextl::vector<std::pair<uint64_t, void*>> EntryPoints;
+  fextl::vector<uint64_t> CodePages;
+  // Address and size of the instructions the decoder decoded, see Decoder::DecodedCode, and the hash of their bytes
+  fextl::vector<std::pair<uint64_t, uint64_t>> Code;
+  XXH128_hash_t CodeHash;
+  // Some of Code was writable, which changes the host code
+  bool InWritableRange;
+};
+
 struct LookupCacheBaseLockToken {
 protected:
   // Protected constructor - only derived classes can construct
@@ -78,7 +113,10 @@ struct GuestToHostMap {
   // walking each block member and destructing objects.
   //
   // This makes `BlockLinks` look like a raw pointer that could memory leak, but since it is backed by the MBR, it won't.
+  //
+  // The pool reuses the memory of severed links, as kept blocks are linked again after each drop.
   fextl::pmr::named_monotonic_page_buffer_resource BlockLinks_mbr;
+  std::pmr::unsynchronized_pool_resource BlockLinks_pool {&BlockLinks_mbr};
   using BlockLinksMapType = std::pmr::map<BlockLinkTag, FEXCore::Context::BlockDelinkerFunc>;
   fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
   BlockLinksMapType* BlockLinks;
@@ -91,6 +129,30 @@ struct GuestToHostMap {
   fextl::robin_map<uint64_t, BlockEntry> BlockList;
 
   fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
+
+  // The variants of the code at an address, the last used one first, so code that takes turns is found too
+  struct KeptVariants {
+    fextl::vector<fextl::shared_ptr<const KeptBlock>> Blocks;
+    // How often the address was compiled since one of them was mapped again
+    uint32_t Misses {};
+  };
+  static constexpr size_t MAX_KEPT_VARIANTS = 4;
+  static constexpr size_t MAX_KEPT_ADDRESSES = 16384;
+  static constexpr size_t MAX_DROPPED_BLOCKS = 65536;
+  fextl::robin_map<uint64_t, KeptVariants> KeptBlocks;
+  // The blocks that were dropped, which are kept once they are compiled again. The code invalidation mutex protects it and
+  // not Lock, as every compile looks here: only InvalidateRange changes it, with that mutex held exclusively, and a compile
+  // holds it shared.
+  fextl::robin_set<uint64_t> DroppedBlocks;
+
+  // Whether to look for a kept block when the address is compiled, and to keep the block if there is none. Code that gets
+  // new bytes each time, as from a JIT, would pay for that in vain, so after a few misses only every power of two of
+  // them does it, and the one after that, which can find what was kept.
+  // Called with the code invalidation mutex held shared, see DroppedBlocks.
+  bool WantsKeptBlock(uint64_t Address);
+  // Adds the block, or marks it as the last used one if it was mapped again
+  void KeepBlock(uint64_t Address, fextl::shared_ptr<const KeptBlock> Block, bool MappedAgain, const LookupCacheWriteLockToken&);
+  void ClearKeptBlocks(const LookupCacheWriteLockToken&);
 
   GuestToHostMap();
 
@@ -136,7 +198,12 @@ struct GuestToHostMap {
 
     for (auto it = lower; it != upper; it++) {
       for (const auto& Entry : it->second) {
-        Erase(Entry, lk);
+        if (Erase(Entry, lk)) {
+          if (DroppedBlocks.size() >= MAX_DROPPED_BLOCKS) {
+            DroppedBlocks.clear();
+          }
+          DroppedBlocks.insert(Entry);
+        }
       }
     }
     CodePages.erase(lower, upper);
@@ -147,12 +214,17 @@ struct GuestToHostMap {
     BlockLinks->insert({{GuestDestination, HostLink}, delinker});
   }
 
-  bool AddBlockExecutableRange(const std::ranges::input_range auto& Addresses, uint64_t Start, uint64_t Length, const LookupCacheWriteLockToken&) {
+  // With Again, the addresses may be in the lists already: a drop only clears those of its own pages
+  bool AddBlockExecutableRange(const std::ranges::input_range auto& Addresses, uint64_t Start, uint64_t Length,
+                               const LookupCacheWriteLockToken&, bool Again = false) {
     bool rv = false;
 
     for (auto CurrentPage = Start >> 12, EndPage = (Start + Length - 1) >> 12; CurrentPage <= EndPage; CurrentPage++) {
       auto& CodePage = CodePages[CurrentPage];
       rv |= CodePage.empty();
+      if (Again) {
+        std::erase_if(CodePage, [&](uint64_t Address) { return std::ranges::find(Addresses, Address) != std::ranges::end(Addresses); });
+      }
       CodePage.insert(CodePage.end(), Addresses.begin(), Addresses.end());
     }
 
@@ -288,13 +360,14 @@ public:
   // Appends a list of Block {Address} to CodePages [Start, Start + Length)
   // Calls OnNewPages if new pages are marked as containing code, with the lock still held: a thread that finds a page
   // marked relies on what OnNewPages does for it, such as trapping writes to it, being done.
-  void AddBlockExecutableRange(FEXCore::Core::InternalThreadState* Thread, auto& Addresses, uint64_t Start, uint64_t Length, auto&& OnNewPages) {
+  void AddBlockExecutableRange(FEXCore::Core::InternalThreadState* Thread, auto& Addresses, uint64_t Start, uint64_t Length,
+                               auto&& OnNewPages, bool Again = false) {
     std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
       Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheWriteLockTime : nullptr);
     auto lk = Shared->AcquireWriteLock();
     LockTime.reset();
 
-    if (Shared->AddBlockExecutableRange(Addresses, Start, Length, lk)) {
+    if (Shared->AddBlockExecutableRange(Addresses, Start, Length, lk, Again)) {
       OnNewPages();
     }
   }

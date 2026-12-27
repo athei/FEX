@@ -453,6 +453,13 @@ public:
   std::optional<uintptr_t>
   TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst, bool CheckWritableCode);
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  // Whether a compile by the thread depends on nothing that KeptBlock doesn't hold
+  bool CanKeepBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t MaxInst) const;
+  // Maps the block at the address again if it is kept and its code is as it was, see KeptBlock. Returns its host code.
+  uintptr_t MapKeptBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+  void KeepBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, const CPU::CPUBackend::CompiledCode& CompiledCode,
+                 fextl::vector<uint64_t> CodePages);
+  void ClearKeptBlocks();
 
   FEXCore::JITSymbols Symbols;
 

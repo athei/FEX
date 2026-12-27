@@ -545,8 +545,15 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   uintptr_t HostCode {};
   auto GuestRip = Record->GuestRIP;
 
-  if (TFSet) {
-    // If TF is set, the cache must be skipped as different code needs to be generated.
+  bool IsECTarget = false;
+#ifdef ARCHITECTURE_arm64ec
+  // The target can have become EC code since the block was compiled
+  IsECTarget = GuestRip < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(GuestRip);
+#endif
+
+  if (TFSet || IsECTarget) {
+    // If TF is set, the cache must be skipped as different code needs to be generated. The dispatcher leaves the JIT for
+    // EC code.
     Frame->State.rip = GuestRip;
     return Frame->Pointers.DispatcherLoopTop;
   } else {
@@ -940,6 +947,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
 
   CodeData.EntryPoints.clear();
+  CodeData.HasECExit = false;
   // A restart can move the host code, so the offsets of a previous attempt are stale.
   DebugData->Subblocks.clear();
   DebugData->GuestOpcodes.clear();

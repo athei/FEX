@@ -1639,7 +1639,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
   bool WantsDataMasks = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
   // For DiskCache::Store, see CodeMatchesDecoded
-  const bool KeepsAllInsts = CTX->DiskCache.IsWritingDiskCache();
+  const bool KeepsAllInsts = KeepsCode || CTX->DiskCache.IsWritingDiskCache();
 
   while (!FinalInstruction && (Paused || !BlocksToDecode.empty())) {
     bool Pausing = false;
@@ -1900,8 +1900,37 @@ bool Decoder::InstMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code
   });
 }
 
-void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
+std::optional<Decoder::DecodedCode> Decoder::GetDecodedCode() {
+  if (BlockInfo.InValidatedRange ||
+      std::ranges::any_of(BlockInfo.Blocks, [](const auto& Block) { return Block.BlockStatus != DecodedBlockStatus::SUCCESS; })) {
+    return std::nullopt;
+  }
+
+  if (!FetchedInstsSorted) {
+    std::ranges::sort(FetchedInsts, {}, &FetchedInst::Address);
+    FetchedInstsSorted = true;
+  }
+
+  DecodedCode Code;
+  for (const auto& Inst : FetchedInsts) {
+    if (Code.Ranges.empty() || Inst.Address > Code.Ranges.back().first + Code.Ranges.back().second) {
+      Code.Ranges.emplace_back(Inst.Address, 0);
+    }
+    // Blocks can overlap, as with a jump into an instruction
+    auto& [Start, Size] = Code.Ranges.back();
+    const uint64_t Known = std::min<uint64_t>(Inst.Size, Start + Size - Inst.Address);
+    if (std::memcmp(Code.Bytes.data() + Code.Bytes.size() - (Start + Size - Inst.Address), Inst.Bytes.data(), Known) != 0) {
+      return std::nullopt;
+    }
+    Code.Bytes.insert(Code.Bytes.end(), Inst.Bytes.begin() + Known, Inst.Bytes.begin() + Inst.Size);
+    Size += Inst.Size - Known;
+  }
+  return Code;
+}
+
+void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool KeepsCode) {
   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
+  this->KeepsCode = KeepsCode;
   BlockInfo.TotalInstructionCount = 0;
   BlockInfo.Blocks.clear();
   VisitedBlocks.clear();

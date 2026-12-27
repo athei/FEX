@@ -13,10 +13,12 @@ $end_info$
 #include "Interface/Context/Context.h"
 #include "Interface/Core/LookupCache.h"
 
+#include <bit>
+
 namespace FEXCore {
 GuestToHostMap::GuestToHostMap()
   : BlockLinks_mbr {"FEXMem_BlockLinks"} {
-  BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(&BlockLinks_mbr);
+  BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(&BlockLinks_pool);
   // Setup our PMR map.
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
 }
@@ -105,7 +107,41 @@ void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
   Shared->ClearCache(lk);
 }
 
-void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
+bool GuestToHostMap::WantsKeptBlock(uint64_t Address) {
+  if (!DroppedBlocks.contains(Address)) {
+    return false;
+  }
+  auto lk = AcquireWriteLock();
+  const auto It = KeptBlocks.find(Address);
+  if (It == KeptBlocks.end()) {
+    return true;
+  }
+  const auto Misses = ++It->second.Misses;
+  return Misses <= MAX_KEPT_VARIANTS || std::has_single_bit(Misses) || std::has_single_bit(Misses - 1);
+}
+
+void GuestToHostMap::KeepBlock(uint64_t Address, fextl::shared_ptr<const KeptBlock> Block, bool MappedAgain, const LookupCacheWriteLockToken& lk) {
+  if (KeptBlocks.size() >= MAX_KEPT_ADDRESSES && !KeptBlocks.contains(Address)) {
+    ClearKeptBlocks(lk);
+  }
+
+  auto& Variants = KeptBlocks[Address];
+  if (MappedAgain) {
+    Variants.Misses = 0;
+  }
+  std::erase(Variants.Blocks, Block);
+  if (Variants.Blocks.size() >= MAX_KEPT_VARIANTS) {
+    Variants.Blocks.pop_back();
+  }
+  Variants.Blocks.insert(Variants.Blocks.begin(), std::move(Block));
+}
+
+void GuestToHostMap::ClearKeptBlocks(const LookupCacheWriteLockToken&) {
+  KeptBlocks.clear();
+}
+
+void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
+  ClearKeptBlocks(lk);
   // Allocate a new pointer from the BlockLinks pma again.
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
   // All code is gone, clear the block list

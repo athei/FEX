@@ -181,6 +181,21 @@ void SetSupportsLSE(bool Supported) {
   HostSupportsLSE.store(Supported, std::memory_order_relaxed);
 }
 
+void ProbeWrite(uint64_t Addr) {
+  if (HostSupportsLSE.load(std::memory_order_relaxed)) {
+    // A single instruction, as in StoreCAS: another thread can store to the bytes next to this one all the time. Not a
+    // compare-and-swap, which only writes if the value matches.
+    uint32_t Old;
+    asm volatile(".arch_extension lse\n"
+                 "ldsetalb wzr, %w[Old], [%[Addr]]"
+                 : [Old] "=r"(Old)
+                 : [Addr] "r"(Addr)
+                 : "memory");
+  } else {
+    std::atomic_ref<uint8_t>(*reinterpret_cast<uint8_t*>(Addr)).fetch_or(0);
+  }
+}
+
 /**
  * @brief Compare-and-swap with LSE, for hosts that have it.
  *

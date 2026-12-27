@@ -1488,8 +1488,14 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
     auto* FrontendData = GetFrontendThreadData(Thread);
     if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress, FrontendData ? &FrontendData->LastWriteRetry : nullptr)) {
-      if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
-          CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+      // The write of a split atomic comes from FEX's emulation of it, not from the JIT
+      const bool InAtomic = FrontendData && FrontendData->UnalignedAccess.IsProbing();
+      const bool InlineSMC = (InAtomic || CTX->IsAddressInCodeBuffer(Thread, Context->Pc)) && !CTX->IsCurrentBlockSingleInst(Thread) &&
+                             CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
+      if (InlineSMC && InAtomic) {
+        LogMan::Msg::DFmt("Handled inline self-modifying code of a split atomic: fault: {:X}", FaultAddress);
+        FrontendData->UnalignedAccess.RestartBlock(Context->Pc, Context->Sp);
+      } else if (InlineSMC) {
         Context::ReconstructThreadState(Context);
         LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                           Thread->CurrentFrame->State.rip, FaultAddress);
@@ -1523,9 +1529,17 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   }
 
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
-  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Context::HandleUnalignedAccess(Context, *Exception)) {
-    LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", Context->Pc);
-    return true;
+  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT) {
+    if (Context::HandleUnalignedAccess(Context, *Exception)) {
+      LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", Context->Pc);
+      return true;
+    }
+    if (GetFrontendThreadData(Thread)->UnalignedAccess.RestartsBlock()) {
+      // Inline self-modifying code, as for a store of the JIT above
+      Context::ReconstructThreadState(Context);
+      Context::ResumeAtLoopTop(Context, true);
+      return true;
+    }
   }
 
   LogMan::Msg::DFmt("Reconstructing context");

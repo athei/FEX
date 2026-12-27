@@ -1216,6 +1216,15 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     return true;
   }
 
+  // Resumes at the instruction the block was interrupted in, in the dispatcher, forcing a single step
+  const auto RestartBlock = [&] {
+    Exception::ReconstructThreadState(Thread, *NativeContext);
+    NativeContext->Pc = CPUArea.DispatcherLoopTopEnterECFillSRA();
+    NativeContext->Sp = CPUArea.EmulatorStackBase();
+    NativeContext->X11 = 1;                                        // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+    NativeContext->X17 = reinterpret_cast<uint64_t>(CPUArea.Area); // Set EC_ENTRY_CPUAREA_REG
+  };
+
   if (FEX::Windows::IsDataAccessViolation(*Exception)) {
     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
 
@@ -1233,16 +1242,19 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress,
                                                                              FrontendData ? &FrontendData->LastWriteRetry : nullptr)) {
       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
-      if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
-          CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+      // The write of a split atomic comes from FEX's emulation of it, not from the JIT
+      const bool InAtomic = FrontendData && FrontendData->UnalignedAccess.IsProbing();
+      const bool InlineSMC = (InAtomic || CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc)) && !CTX->IsCurrentBlockSingleInst(Thread) &&
+                             CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
+      if (InlineSMC && InAtomic) {
+        LogMan::Msg::DFmt("Handled inline self-modifying code of a split atomic: fault: {:X}", FaultAddress);
+        FrontendData->UnalignedAccess.RestartBlock(NativeContext->Pc, NativeContext->Sp);
+      } else if (InlineSMC) {
         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
-        Exception::ReconstructThreadState(Thread, *NativeContext);
-        LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", NativeContext->Pc,
-                          Thread->CurrentFrame->State.rip, FaultAddress);
-        NativeContext->Pc = CPUArea.DispatcherLoopTopEnterECFillSRA();
-        NativeContext->Sp = CPUArea.EmulatorStackBase();
-        NativeContext->X11 = 1;                                        // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
-        NativeContext->X17 = reinterpret_cast<uint64_t>(CPUArea.Area); // Set EC_ENTRY_CPUAREA_REG
+        const uint64_t HostPc = NativeContext->Pc;
+        RestartBlock();
+        LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", HostPc, Thread->CurrentFrame->State.rip,
+                          FaultAddress);
       } else {
         LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", NativeContext->Pc, FaultAddress);
       }
@@ -1256,9 +1268,16 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
   }
 
   bool IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
-  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Exception::HandleUnalignedAccess(CPUArea, *NativeContext, *Exception, IsJIT)) {
-    LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", NativeContext->Pc);
-    return true;
+  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT) {
+    if (Exception::HandleUnalignedAccess(CPUArea, *NativeContext, *Exception, IsJIT)) {
+      LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", NativeContext->Pc);
+      return true;
+    }
+    if (GetFrontendThreadData(Thread)->UnalignedAccess.RestartsBlock()) {
+      // Inline self-modifying code, as for a store of the JIT above
+      RestartBlock();
+      return true;
+    }
   }
 
   if (NativeContext->Pc == reinterpret_cast<uint64_t>(&FEXCore::Assert::ForcedAssert)) {

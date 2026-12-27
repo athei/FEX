@@ -5,7 +5,6 @@
 #include "UnalignedAccess.h"
 
 #include <algorithm>
-#include <atomic>
 
 #include <ntstatus.h>
 
@@ -71,11 +70,6 @@ namespace {
   }
 
   extern "C" const uint32_t FEX_RunUntilFault_Resume[];
-
-  // Faults as a write if the byte can't be written, and doesn't change it
-  void ProbeWrite(uint64_t Address) {
-    std::atomic_ref<uint8_t>(*reinterpret_cast<uint8_t*>(Address)).fetch_or(0);
-  }
 } // namespace
 
 std::optional<int32_t> UnalignedAccess::Handle(FEXCore::Context::Context& CTX, FEXCore::Core::InternalThreadState* Thread,
@@ -88,9 +82,11 @@ std::optional<int32_t> UnalignedAccess::Handle(FEXCore::Context::Context& CTX, F
     uint64_t ProgramCounter;
     uint64_t* GPRs;
     bool IsJIT;
+    volatile bool& Probing;
     std::optional<int32_t> Result;
-  } Args {Operand, Thread, HandlerType, ProgramCounter, GPRs, IsJIT, std::nullopt};
+  } Args {Operand, Thread, HandlerType, ProgramCounter, GPRs, IsJIT, Probing, std::nullopt};
 
+  Restart = false;
   const auto GuestOperand = FEXCore::ArchHelpers::Arm64::GetUnalignedOperand(*reinterpret_cast<const uint32_t*>(ProgramCounter), GPRs, IsJIT);
   if (!GuestOperand) {
     // Accesses no guest memory
@@ -104,15 +100,25 @@ std::optional<int32_t> UnalignedAccess::Handle(FEXCore::Context::Context& CTX, F
     const uint64_t Last = First + Args.Operand.Size - 1;
     // The emulation stores the two halves one after the other. If the second store faulted, the operation would take
     // place once more when the guest resumes. As on x86 the lower page comes first, and a compare exchange that doesn't
-    // store needs write access too.
-    if (Args.Operand.IsWrite && ((First ^ Last) & FEXCore::Utils::FEX_PAGE_MASK)) {
-      ProbeWrite(First);
-      ProbeWrite(Last);
+    // store needs write access too. In the JIT an operand within one page is probed too: the write may be one into the
+    // block that runs, which has to start again before anything is stored, see RestartBlock.
+    const bool SplitsPage = (First ^ Last) & FEXCore::Utils::FEX_PAGE_MASK;
+    if (Args.Operand.IsWrite && (SplitsPage || Args.IsJIT)) {
+      Args.Probing = Args.IsJIT;
+      FEXCore::ArchHelpers::Arm64::ProbeWrite(First);
+      if (SplitsPage) {
+        FEXCore::ArchHelpers::Arm64::ProbeWrite(Last);
+      }
+      Args.Probing = false;
     }
     Args.Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Args.Thread, Args.HandlerType, Args.ProgramCounter, Args.GPRs, Args.IsJIT);
   };
   if (RunUntilFault(Emulate, &Args, &ResumeSp)) {
     return Args.Result;
+  }
+  Probing = false;
+  if (Restart) {
+    return std::nullopt;
   }
 
   // The fault can have ended the emulation with the lock held
@@ -147,5 +153,11 @@ bool UnalignedAccess::HandleFault(const EXCEPTION_RECORD& Rec, uint64_t& Pc, uin
   Pc = reinterpret_cast<uint64_t>(FEX_RunUntilFault_Resume);
   Sp = ResumeSp;
   return true;
+}
+
+void UnalignedAccess::RestartBlock(uint64_t& Pc, uint64_t& Sp) {
+  Restart = true;
+  Pc = reinterpret_cast<uint64_t>(FEX_RunUntilFault_Resume);
+  Sp = ResumeSp;
 }
 } // namespace FEX::Windows

@@ -54,9 +54,14 @@ struct UnalignedOperand {
 FEX_DEFAULT_VISIBILITY std::optional<UnalignedOperand> GetUnalignedOperand(uint32_t Instr, const uint64_t* GPRs, bool IsJIT);
 
 /**
- * @brief Whether HandleUnalignedAccess can use the atomics of ARMv8.1 LSE. It does not until this is called.
+ * @brief Whether HandleUnalignedAccess and ProbeWrite can use the atomics of ARMv8.1 LSE. They do not until this is called.
  */
 void SetSupportsLSE(bool Supported);
+
+/**
+ * @brief Faults as a write if the byte can't be written, and doesn't change it.
+ */
+FEX_DEFAULT_VISIBILITY void ProbeWrite(uint64_t Addr);
 
 /**
  * @brief Copies Size bytes from Src to Dst, for reads of memory that can go away at any moment, such as guest code.

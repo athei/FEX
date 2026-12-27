@@ -81,7 +81,12 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
 
   auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
 
-  Latest = Buffer;
+  {
+    // Outlives the lock: this can be the last reference to the previous buffer, which is then unmapped
+    auto Previous = Buffer;
+    std::scoped_lock lk {LatestLock};
+    Latest.swap(Previous);
+  }
 
   OnCodeBufferAllocated(Buffer);
 
@@ -89,20 +94,23 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
-  if (!Latest) {
-    AllocateNew(INITIAL_CODE_SIZE);
+  {
+    std::scoped_lock lk {LatestLock};
+    if (Latest) {
+      return Latest;
+    }
   }
-  return Latest;
+  return AllocateNew(INITIAL_CODE_SIZE);
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
-  if (!Latest) {
-    // Allocate initial CodeBuffer and return it
-    return GetLatest();
+  size_t NewCodeBufferSize = INITIAL_CODE_SIZE;
+  {
+    std::scoped_lock lk {LatestLock};
+    if (Latest) {
+      NewCodeBufferSize = std::min<size_t>(Latest->TotalAllocationSize() * 2, MAX_CODE_SIZE);
+    }
   }
-
-  auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
   return AllocateNew(NewCodeBufferSize);
 }
 

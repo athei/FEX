@@ -106,7 +106,7 @@ struct GuestToHostMap {
       .first->second;
   }
 
-  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheReadLockToken&) {
+  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheBaseLockToken&) {
     auto HostCode = BlockList.find(Address);
     if (HostCode == BlockList.end()) {
       return nullptr;

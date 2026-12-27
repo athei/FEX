@@ -90,8 +90,10 @@ public:
   // Makes a page FEX trapped writable again after a write fault. A page whose writes keep faulting, see CountWriteFault,
   // isn't trapped again: code compiled from it checks its instructions instead. Returns whether the store runs again. That
   // is also the case where another thread made the page writable, and no longer executable, between the store and here.
-  // LastRetry is per thread, null before the thread has one. Called with ThreadCreationMutex held.
-  bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress, FaultRetry* LastRetry);
+  // That takes a query of the page, which only a write needs. LastRetry is per thread, null before the thread has one.
+  // Called with ThreadCreationMutex held.
+  bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress, bool IsWrite,
+                                FaultRetry* LastRetry);
 
   // Invalidates code in the input interval and unprotects any RWX intervals in it, which code compiled from it then
   // leaves writable until EndUntrackedWrite. If false is returned there was nothing to unprotect and no write to end.

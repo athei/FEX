@@ -1487,7 +1487,8 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     std::scoped_lock Lock(ThreadCreationMutex);
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
     auto* FrontendData = GetFrontendThreadData(Thread);
-    if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress, FrontendData ? &FrontendData->LastWriteRetry : nullptr)) {
+    if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress, FEX::Windows::IsWriteAccessViolation(*Exception),
+                                                      FrontendData ? &FrontendData->LastWriteRetry : nullptr)) {
       // The write of a split atomic comes from FEX's emulation of it, not from the JIT
       const bool InAtomic = FrontendData && FrontendData->UnalignedAccess.IsProbing();
       const bool InlineSMC = (InAtomic || CTX->IsAddressInCodeBuffer(Thread, Context->Pc)) && !CTX->IsCurrentBlockSingleInst(Thread) &&

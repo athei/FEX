@@ -145,6 +145,12 @@ static inline bool IsDataAccessViolation(const EXCEPTION_RECORD& Record) {
   return Record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && Record.ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT;
 }
 
+// Whether an access violation can come from the trap of a page. Trapped pages stay readable, so an atomic that faults on
+// one reports a write as a store does. It reports a read only on a page that can't be read either.
+static inline bool IsWriteAccessViolation(const EXCEPTION_RECORD& Record) {
+  return Record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && Record.ExceptionInformation[0] == EXCEPTION_WRITE_FAULT;
+}
+
 template<typename TMutex, typename TReg>
 static inline EXCEPTION_RECORD HandleGuestException(TMutex& ThreadCreationMutex, FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault,
                                                     const EXCEPTION_RECORD& Src, TReg& Rip, TReg Rax, TReg Cx, BOOL& FirstChance) {

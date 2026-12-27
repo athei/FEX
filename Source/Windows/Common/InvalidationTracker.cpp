@@ -453,7 +453,7 @@ void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size)
 }
 
 bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc, uint64_t FaultAddress,
-                                                   FaultRetry* LastRetry) {
+                                                   bool IsWrite, FaultRetry* LastRetry) {
   const auto [NeedsInvalidate, UntrapProt, Generation] = [&](uint64_t Address) -> std::tuple<bool, ULONG, uint64_t> {
     std::shared_lock Lock(IntervalsLock);
     if (!RWXIntervals.Query(Address).Enclosed) {
@@ -507,7 +507,7 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
   // The store may have hit the trap of a page that another thread has since given a protection without execute, which
   // took the page out of the intervals. If the page is writable now, the store runs again. It does so once per page and
   // generation: a page is only trapped again in the intervals, so if no range left them since, the trap wasn't the cause.
-  if (!Generation || !LastRetry) {
+  if (!IsWrite || !Generation || !LastRetry) {
     return false;
   }
   const FaultRetry Retry {FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, Generation};

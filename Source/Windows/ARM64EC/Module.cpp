@@ -1240,6 +1240,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     std::scoped_lock Lock(ThreadCreationMutex);
     auto* FrontendData = GetFrontendThreadData(Thread);
     if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress,
+                                                                             FEX::Windows::IsWriteAccessViolation(*Exception),
                                                                              FrontendData ? &FrontendData->LastWriteRetry : nullptr)) {
       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
       // The write of a split atomic comes from FEX's emulation of it, not from the JIT

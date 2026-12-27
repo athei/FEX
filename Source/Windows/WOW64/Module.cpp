@@ -1595,10 +1595,11 @@ void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 }
 
-void BTCpuFlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
+// Wine calls this with a null range, once it had no room for the work of another process
+void BTCpuFlushInstructionCacheHeavy(const void*, SIZE_T) {
   ScopedSyscallCallback Callback;
   std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  InvalidationTracker->HandleLostWork();
 }
 
 void __wine_fix_memory_info(MEMORY_BASIC_INFORMATION* Info) {

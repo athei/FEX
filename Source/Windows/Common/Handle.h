@@ -57,9 +57,12 @@ inline bool ValidateHandleAccess(HANDLE Handle, ACCESS_MASK Access) {
   return (Info.GrantedAccess & Access) == Access;
 }
 
+// Returns an empty handle if the call fails
 inline ScopedHandle DupHandle(HANDLE Handle, ACCESS_MASK Access) {
-  HANDLE Duplicated = INVALID_HANDLE_VALUE;
-  NtDuplicateObject(NtCurrentProcess(), Handle, NtCurrentProcess(), &Duplicated, Access, 0, 0);
+  HANDLE Duplicated;
+  if (NtDuplicateObject(NtCurrentProcess(), Handle, NtCurrentProcess(), &Duplicated, Access, 0, 0)) {
+    return {};
+  }
   return ScopedHandle {Duplicated};
 }
 } // namespace FEX::Windows

@@ -55,6 +55,11 @@ public:
   // InvalidateContainingSection before it. Ends the range that call kept out of the intervals, if it found a section.
   void FinishSectionUnmap();
   void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free, bool CodeLockHeld = false);
+  // Called when work that other processes queued for this one was lost. It can be any change of any page, so this drops all
+  // code and what is known of the pages, which the next compile asks Wine about again. The pages the guest can still
+  // write and execute stay in RWXIntervals, as Wine reports the trap's protection for one that is trapped. Called with
+  // ThreadCreationMutex held, in a state where the hooks are not called for FEX's syscalls.
+  void HandleLostWork();
   // Called after a successful free syscall, with the range it reported
   void HandleMemoryFreeNotification(uint64_t Address, uint64_t Size, bool CodeLockHeld);
 

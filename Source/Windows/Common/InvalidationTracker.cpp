@@ -12,6 +12,9 @@
 #include <ntstatus.h>
 #include <windef.h>
 #include <winternl.h>
+#include <handleapi.h>
+
+#include "Handle.h"
 
 namespace FEX::Windows {
 InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads,
@@ -422,6 +425,56 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
   }
 
   InvalidateIntervalInternal(AlignedBase, AlignedSize, CodeLockHeld);
+}
+
+void InvalidationTracker::HandleLostWork() {
+  // Through a handle, Wine answers as it does for another process, with the protection the guest gave a trapped page
+  const auto Process = DupHandle(NtCurrentProcess(), PROCESS_QUERY_INFORMATION);
+  std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+
+  {
+    std::unique_lock Lock(IntervalsLock);
+
+    FEXCore::IntervalList<uint64_t> Writable;
+    for (const auto& Interval : RWXIntervals) {
+      for (auto Begin = Interval.Offset; Begin < Interval.End;) {
+        MEMORY_BASIC_INFORMATION Info;
+        if (!Process || NtQueryVirtualMemory(*Process, reinterpret_cast<void*>(Begin), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {
+          // The trapped pages can't be told from the read-only ones. A trapped one has to stay, or its next write faults in the guest.
+          Writable.Insert({Begin, Interval.End});
+          break;
+        }
+        const auto End = std::min<uint64_t>(Interval.End, reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize);
+        if (Info.State == MEM_COMMIT && ProtIsEffectivelyExecutable(Info.Protect) && ProtIsWritable(Info.Protect)) {
+          Writable.Insert({Begin, End});
+        }
+        Begin = End;
+      }
+    }
+
+    // A page that isn't writable for the guest has no trap left: Wine drops it with the change of the protection
+    const auto Forget = [this](FEXCore::IntervalList<uint64_t>::Interval Range) {
+      XIntervals.Remove(Range);
+      RWXIntervals.Remove(Range);
+      ForgetValidatedPages(Range);
+      TrappedIntervals.Remove(Range);
+      DEPPromotedIntervals.Remove(Range);
+    };
+    uint64_t Begin = 0;
+    for (const auto& Interval : Writable) {
+      if (Begin < Interval.Offset) {
+        Forget({Begin, Interval.Offset});
+      }
+      Begin = Interval.End;
+    }
+    Forget({Begin, std::numeric_limits<uint64_t>::max()});
+    FetchFaultPages.clear();
+    SharedWriteIntervals.Clear();
+    SharedWriteCheckedIntervals.Clear();
+  }
+
+  // IntervalsLock cannot be held during invalidation. No compile runs in between.
+  InvalidateIntervalInternalLocked(0, std::numeric_limits<uint64_t>::max());
 }
 
 void InvalidationTracker::HandleMemoryFreeNotification(uint64_t Address, uint64_t Size, bool CodeLockHeld) {

@@ -1575,13 +1575,14 @@ void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
   }
 }
 
-void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
+// Wine calls this with a null range, once it had no room for the work of another process
+void FlushInstructionCacheHeavy(const void*, SIZE_T) {
   if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
     return;
   }
 
   std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  InvalidationTracker->HandleLostWork();
 }
 
 // Wine calls this for a flush of this process's own, and in the cross-process work for one another process queued.

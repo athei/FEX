@@ -540,6 +540,16 @@ static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record
   // No need to reset HostCode here as the exit linker pointer is stored separately, and if the block is relinked it will be updated.
 }
 
+void SetReturnTargetDropped([[maybe_unused]] uint64_t HostCode, [[maybe_unused]] bool Dropped) {
+#ifdef _WIN32
+  using namespace FEXCore::ArchHelpers::Arm64;
+  auto* Inst = reinterpret_cast<uint32_t*>(HostCode) - 1;
+  LOGMAN_THROW_A_FMT(*Inst == RETURN_TARGET_INST || *Inst == DROPPED_RETURN_TARGET_INST, "Not an entry point: {:x}", HostCode);
+  std::atomic_ref<uint32_t>(*Inst).store(Dropped ? DROPPED_RETURN_TARGET_INST : RETURN_TARGET_INST, std::memory_order::relaxed);
+  ARMEmitter::Emitter::ClearICache(Inst, 4);
+#endif
+}
+
 uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record) {
   auto Thread = Frame->Thread;
   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
@@ -999,6 +1009,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   CursorIncrement(sizeof(JITCodeHeader));
 
   auto CodeBegin = GetCursorAddress<uint8_t*>();
+  for (size_t i = 0; i < NumPaddingWords; ++i) {
+    brk(0);
+  }
 
   // AAPCS64
   // r30      = LR
@@ -1060,6 +1073,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         PendingCallReturnTargetLabel = nullptr;
 
         BindOrRestart(&IsReturnTarget->second);
+#ifdef _WIN32
+        // Links and lookups skip this one, see SetReturnTargetDropped
+        dc32(FEXCore::ArchHelpers::Arm64::RETURN_TARGET_INST);
+#endif
         CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
 

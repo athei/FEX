@@ -102,8 +102,9 @@ DEF_OP(ExitFunction) {
       // a shadow stack of <GuestReturnRIP, HostReturnPC> pairs is maintained, acting as a first level cache for any
       // return operations. As the guest may not balance calls and returns exactly, an exception handler is expected to
       // be installed by the frontend, to reset the shadow stack to the middle of its valid bounds on overflow/underflow.
-      // This shadow stack is also cleared on block invalidation operations or codebuffer switches, to ensure all pointed-to
-      // host code is always valid.
+      // This shadow stack is also cleared on codebuffer switches, to ensure all pointed-to host code is always valid, and
+      // on block invalidation operations if the thread looked up a block of the page. For any other thread, returns to the
+      // invalidated blocks lead to the dispatcher, see SetReturnTargetDropped.
 
       // This code will be backpatched by Arm64JITCore_ExitFunctionLink, below is an enumeration of all the possible cases.
       // Jump thunks are emitted in JIT.cpp after compilation of the entire multiblock.

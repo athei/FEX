@@ -392,7 +392,7 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
                          std::span<std::byte> CachedCode) {
   LOGMAN_THROW_A_FMT(!HostBlocks.empty(), "Tried to validate without any host blocks");
   // Skip any cached data before the first host block
-  CachedCode = CachedCode.subspan(*HostBlocks.begin() - sizeof(CPU::CPUBackend::JITCodeHeader));
+  CachedCode = CachedCode.subspan(*HostBlocks.begin() - CPU::CPUBackend::FirstEntryPointOffset);
 
   if (!ValidationCTX) {
     ValidationCTX.reset(static_cast<ContextImpl*>(FEXCore::Context::Context::CreateNewContext(CTX.HostFeatures).release()));
@@ -467,10 +467,12 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
       for (int i : {0, 1}) {
         std::span Buffer = (i == 0 ? CachedCode : CodeBufferRangeRef);
 
-        // Second instruction is always a constant load for relative offset to the (multi)block start
-        int32_t addr = (*reinterpret_cast<uint32_t*>(&Buffer[*BlockIt - *HostBlocks.begin() + 4]) & 0x3ff'ffe0) << 11;
+        // The first instruction is always a constant load of the relative offset to the (multi)block start
+        int32_t addr =
+          (*reinterpret_cast<uint32_t*>(&Buffer[*BlockIt - *HostBlocks.begin() + CPU::CPUBackend::FirstEntryPointOffset]) & 0x3ff'ffe0) << 11;
         addr >>= 14;
-        auto header = reinterpret_cast<CPU::CPUBackend::JITCodeHeader*>(&Buffer[*BlockIt - *HostBlocks.begin() + 4 + addr]);
+        auto header = reinterpret_cast<CPU::CPUBackend::JITCodeHeader*>(
+          &Buffer[*BlockIt - *HostBlocks.begin() + CPU::CPUBackend::FirstEntryPointOffset + addr]);
         auto tail = reinterpret_cast<CPU::CPUBackend::JITCodeTail*>(reinterpret_cast<uintptr_t>(header) + header->OffsetToBlockTail);
         (i == 0 ? GuestBlockAddr : GuestBlockAddrRef) = tail->RIP - Section.FileStartVA;
         LogMan::Msg::EFmt("Recorded rip {}: {:#x} (offset {:#x})", i, tail->RIP, tail->RIP - Section.FileStartVA);

@@ -1313,6 +1313,14 @@ uintptr_t ContextImpl::MapKeptBlock(FEXCore::Core::InternalThreadState* Thread, 
       return 0;
     }
 
+    {
+      auto lk = Shared->AcquireWriteLock();
+      FEXCore::Allocator::ScopedJITWrite JITWrite;
+      for (const auto& [_, Host] : Block->EntryPoints) {
+        CPU::SetReturnTargetDropped(reinterpret_cast<uintptr_t>(Host), false);
+      }
+    }
+
     uintptr_t HostCode {};
     for (const auto& [Address, Host] : Block->EntryPoints) {
       Thread->LookupCache->AddBlockMapping(Thread, Address, Block->CodePages, Host);

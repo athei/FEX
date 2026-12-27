@@ -1545,6 +1545,15 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     return true;
   }
 
+  if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && FEXCore::ArchHelpers::Arm64::HandleDroppedReturnTarget(Thread, Context->Pc)) {
+    Context::ReconstructThreadState(Context);
+    LogMan::Msg::DFmt("Returned to a dropped block: pc: {:X} rip: {:X}", Context->Pc, Thread->CurrentFrame->State.rip);
+    // The callers of the block were often dropped with it, and each return to one would take an exception
+    FEX::Windows::CallRetStack::Reset(Thread);
+    Context::ResumeAtLoopTop(Context, false);
+    return true;
+  }
+
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
   if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT) {
     if (Context::HandleUnalignedAccess(Context, *Exception)) {

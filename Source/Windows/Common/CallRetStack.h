@@ -20,6 +20,11 @@ CallRetStackInfo GetInfoThread(FEXCore::Core::InternalThreadState* Thread) {
           Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 4};
 }
 
+// Makes the thread forget its return addresses, once it is back in the dispatcher
+void Reset(FEXCore::Core::InternalThreadState* Thread) {
+  Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;
+}
+
 void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
   // Allocate the call-ret stack with guard pages on both sides
   const void* CallRetStackAlloc = ::VirtualAlloc(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE,
@@ -33,7 +38,7 @@ void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
   Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + FEXCore::Utils::FEX_PAGE_SIZE);
   ::VirtualAlloc(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, MEM_COMMIT, PAGE_READWRITE);
 
-  Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;
+  Reset(Thread);
 }
 
 void DestroyThread(FEXCore::Core::InternalThreadState* Thread) {

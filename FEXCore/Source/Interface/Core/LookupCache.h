@@ -39,10 +39,11 @@ namespace FEXCore {
  * nothing and is seen as late as by a compile.
  *
  * A drop severs the links to the block and takes it out of the map and the L1 and L2 caches of every thread, and
- * ExitFunctionLink only links to a block that is mapped. A call-return stack is only cleared if its thread has a block of
- * the page in its own caches, so a thread that got there by a link of another one can return into dropped code. That is
- * so for every dropped block, kept or not. The links from the block stay in BlockLinks while it is dropped, so they are
- * severed with their targets.
+ * ExitFunctionLink only links to a block that is mapped. A call-return stack can still lead to it: one is only cleared if
+ * its thread has a block of the page in its own caches, which one that got there by a link of another thread doesn't, and
+ * a thread that is in the block meanwhile goes on there and pushes its return addresses. So a drop also makes returns to
+ * the block lead to the dispatcher, and mapping the block again undoes that, see SetReturnTargetDropped. The links from
+ * the block stay in BlockLinks while it is dropped, so they are severed with their targets.
  */
 struct KeptBlock {
   // Guest and host addresses
@@ -128,6 +129,10 @@ struct GuestToHostMap {
 
   fextl::robin_map<uint64_t, BlockEntry> BlockList;
 
+  // The blocks that an address in BlockList had before and that weren't dropped, as two blocks can have an entry point in
+  // common. Links and call-return stacks still lead there. They can have other pages than the one in BlockList.
+  fextl::robin_map<uint64_t, fextl::vector<BlockEntry>> ReplacedBlocks;
+
   fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
 
   // The variants of the code at an address, the last used one first, so code that takes turns is found too
@@ -157,12 +162,12 @@ struct GuestToHostMap {
   GuestToHostMap();
 
   // Adds to Guest -> Host code mapping
-  const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken&) {
-    // This may replace an existing mapping
-    // NOTE: Generally no previous entry should exist, however there is one exception:
-    //       If the backend updates the active thread's CodeBuffer, the new associated LookupCache
-    //       may already contain the block address. Since is comparatively rare, we'll just leak
-    //       one of the two blocks in this case.
+  const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken& lk) {
+    // This may replace an existing mapping: of an entry point that another block has too, or if the backend updated the
+    // active thread's CodeBuffer and the new associated LookupCache already contained the block address.
+    if (const auto* Previous = FindBlock(Address, lk); Previous && Previous->HostCode != (uintptr_t)HostCode) {
+      ReplacedBlocks[Address].push_back(*Previous);
+    }
     return BlockList
       .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end())})
       .first->second;
@@ -176,29 +181,66 @@ struct GuestToHostMap {
     return &HostCode->second;
   }
 
-  bool Erase(uint64_t Address, const LookupCacheWriteLockToken&) {
-    // Sever any links to this block
+  // Drops the blocks of the address that touch the pages. If that is the one in BlockList, one that is left takes its
+  // place, so that a drop of its own pages finds it.
+  bool Erase(uint64_t Address, uint64_t FirstPage, uint64_t LastPage, const LookupCacheWriteLockToken&) {
+    const auto Block = BlockList.find(Address);
+    if (Block == BlockList.end()) {
+      return false;
+    }
+
+    const auto DropIfTouched = [&](const BlockEntry& Entry) {
+      // Custom IR has no pages
+      const bool Touched = Entry.CodePages.empty() || std::ranges::any_of(Entry.CodePages, [&](uint64_t CodePage) {
+                             return CodePage >> 12 >= FirstPage && CodePage >> 12 <= LastPage;
+                           });
+      if (Touched) {
+        CPU::SetReturnTargetDropped(Entry.HostCode, true);
+      }
+      return Touched;
+    };
+
+    const auto Replaced = ReplacedBlocks.find(Address);
+    const bool HasReplaced = Replaced != ReplacedBlocks.end();
+    bool Dropped = HasReplaced && std::erase_if(Replaced->second, DropIfTouched) != 0;
+    if (DropIfTouched(Block->second)) {
+      Dropped = true;
+      if (HasReplaced && !Replaced->second.empty()) {
+        Block->second = std::move(Replaced->second.back());
+        Replaced->second.pop_back();
+      } else {
+        BlockList.erase(Block);
+      }
+    }
+    if (HasReplaced && Replaced->second.empty()) {
+      ReplacedBlocks.erase(Replaced);
+    }
+    if (!Dropped) {
+      return false;
+    }
+
+    // Sever any links to the address, which don't tell the block they lead to
     auto lower = BlockLinks->lower_bound({Address, nullptr});
     auto upper = BlockLinks->upper_bound({Address, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(UINTPTR_MAX)});
     for (auto it = lower; it != upper; it = BlockLinks->erase(it)) {
       it->second(it->first.HostLink);
     }
-
-    // Remove from BlockList
-    return BlockList.erase(Address) != 0;
+    return true;
   }
 
   void InvalidateRange(uint64_t Start, uint64_t Length) {
     auto lk = AcquireWriteLock();
-    // Erase delinks blocks by patching code. The block delinkers rely on this write window.
+    // Erase patches code. The block delinkers and SetReturnTargetDropped rely on this write window.
     FEXCore::Allocator::ScopedJITWrite JITWrite;
 
-    auto lower = CodePages.lower_bound(Start >> 12);
-    auto upper = CodePages.upper_bound((Start + Length - 1) >> 12);
+    const uint64_t FirstPage = Start >> 12;
+    const uint64_t LastPage = (Start + Length - 1) >> 12;
+    auto lower = CodePages.lower_bound(FirstPage);
+    auto upper = CodePages.upper_bound(LastPage);
 
     for (auto it = lower; it != upper; it++) {
       for (const auto& Entry : it->second) {
-        if (Erase(Entry, lk)) {
+        if (Erase(Entry, FirstPage, LastPage, lk)) {
           if (DroppedBlocks.size() >= MAX_DROPPED_BLOCKS) {
             DroppedBlocks.clear();
           }

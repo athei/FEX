@@ -2378,4 +2378,26 @@ bool HandleSuspendInterrupt(uint64_t& ProgramCounter) {
   return Insts[0] == SUSPEND_INST;
 }
 
+bool HandleDroppedReturnTarget(FEXCore::Core::InternalThreadState* Thread, uint64_t& ProgramCounter) {
+  const auto* Insts = reinterpret_cast<const uint32_t*>(ProgramCounter);
+  // The block can have been mapped again since the exception, and a NOP never raises one
+  if (const auto Inst = __atomic_load_n(Insts, __ATOMIC_RELAXED); Inst != DROPPED_RETURN_TARGET_INST && Inst != RETURN_TARGET_INST) {
+    return false;
+  }
+
+  // The entry point begins with the address of the block's header: an ADR, or an ADRP and possibly an ADD, see LongAddressGen
+  ProgramCounter += 4;
+  const uint32_t Address = Insts[1];
+  const int64_t Offset = static_cast<int32_t>(((Address >> 5) & 0x7'FFFF) << 13 | ((Address >> 29) & 0b11) << 11) >> 11;
+  uint64_t Header = ProgramCounter + Offset;
+  if (Address >> 31) {
+    Header = (ProgramCounter & ~0xFFFULL) + Offset * 4096;
+    if ((Insts[2] & 0xFFC0'0000) == 0x9100'0000) {
+      Header += (Insts[2] >> 10) & 0xFFF;
+    }
+  }
+  Thread->CurrentFrame->State.InlineJITBlockHeader = Header;
+  return true;
+}
+
 } // namespace FEXCore::ArchHelpers::Arm64

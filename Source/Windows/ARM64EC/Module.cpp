@@ -1216,12 +1216,12 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     return true;
   }
 
-  // Resumes at the instruction the block was interrupted in, in the dispatcher, forcing a single step
-  const auto RestartBlock = [&] {
+  // Resumes at the instruction the block was interrupted in, in the dispatcher
+  const auto RestartBlock = [&](bool SingleStep) {
     Exception::ReconstructThreadState(Thread, *NativeContext);
     NativeContext->Pc = CPUArea.DispatcherLoopTopEnterECFillSRA();
     NativeContext->Sp = CPUArea.EmulatorStackBase();
-    NativeContext->X11 = 1;                                        // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+    NativeContext->X11 = SingleStep;                               // ENTRY_FILL_SRA_SINGLE_INST_REG
     NativeContext->X17 = reinterpret_cast<uint64_t>(CPUArea.Area); // Set EC_ENTRY_CPUAREA_REG
   };
 
@@ -1253,7 +1253,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
       } else if (InlineSMC) {
         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
         const uint64_t HostPc = NativeContext->Pc;
-        RestartBlock();
+        RestartBlock(true);
         LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", HostPc, Thread->CurrentFrame->State.rip,
                           FaultAddress);
       } else {
@@ -1276,7 +1276,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     }
     if (GetFrontendThreadData(Thread)->UnalignedAccess.RestartsBlock()) {
       // Inline self-modifying code, as for a store of the JIT above
-      RestartBlock();
+      RestartBlock(true);
       return true;
     }
   }
@@ -1299,6 +1299,16 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     LogMan::Msg::DFmt("Suspending: RIP: {:X} SP: {:X}", NativeContext->Pc, NativeContext->Sp);
     CPUArea.Area->InSimulation = 0;
     *CPUArea.Area->SuspendDoorbell = 0;
+    return true;
+  }
+
+  if (IsJIT && Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION &&
+      FEXCore::ArchHelpers::Arm64::HandleDroppedReturnTarget(Thread, NativeContext->Pc)) {
+    const uint64_t HostPc = NativeContext->Pc;
+    RestartBlock(false);
+    LogMan::Msg::DFmt("Returned to a dropped block: pc: {:X} rip: {:X}", HostPc, Thread->CurrentFrame->State.rip);
+    // The callers of the block were often dropped with it, and each return to one would take an exception
+    FEX::Windows::CallRetStack::Reset(Thread);
     return true;
   }
 

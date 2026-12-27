@@ -56,6 +56,25 @@ constexpr uint32_t ENTRY_SUSPEND_INST = 0xD4395FA0; // brk #0xCAFD
 FEX_DEFAULT_VISIBILITY bool HandleSuspendInterrupt(uint64_t& ProgramCounter);
 
 /**
+ * @brief The instruction before each entry point of a block, on Windows. Only a return by the call-return stack runs it.
+ *
+ * It is a NOP, and a BRK while the block is dropped. The architecture allows to change one into the other while other
+ * threads run it.
+ */
+constexpr uint32_t RETURN_TARGET_INST = 0xD503201F;         // nop
+constexpr uint32_t DROPPED_RETURN_TARGET_INST = 0xD4395FE0; // brk #0xCAFF
+
+/**
+ * @brief Handles an illegal instruction exception in JIT code that comes from a return into a dropped block.
+ *
+ * Changes the thread's state and ProgramCounter to those of a thread at the entry point. The frontend then reconstructs
+ * the guest state and resumes at the top of the dispatcher loop.
+ *
+ * @return false if the exception is another one.
+ */
+FEX_DEFAULT_VISIBILITY bool HandleDroppedReturnTarget(FEXCore::Core::InternalThreadState* Thread, uint64_t& ProgramCounter);
+
+/**
  * @brief The guest memory that HandleUnalignedAccess accesses itself for an instruction.
  */
 struct UnalignedOperand {

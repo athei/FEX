@@ -146,6 +146,7 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
   // All code is gone, clear the block list
   BlockList.clear();
+  ReplacedBlocks.clear();
 }
 
 } // namespace FEXCore

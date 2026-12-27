@@ -92,7 +92,6 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
         RWXIntervals.Remove(ProtInterval);
         ForgetValidatedPages(ProtInterval);
         TrappedIntervals.Remove(ProtInterval);
-        OtherProtectedIntervals.Remove(ProtInterval);
       } else if (!ProtIsWritable(Prot) && CodeLockHeld) {
         // Without FixMemoryInfo, VirtualQuery reports PAGE_EXECUTE_READ for a page FEX trapped, so the guest may be
         // restoring a protection it got there, which on Windows leaves the page writable. Only a page FEX never trapped
@@ -113,7 +112,6 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
       RWXIntervals.Remove(ProtInterval);
       ForgetValidatedPages(ProtInterval);
       TrappedIntervals.Remove(ProtInterval);
-      OtherProtectedIntervals.Remove(ProtInterval);
       if (DEPDisabled) {
         DEPPromotedIntervals.Remove(ProtInterval);
       }
@@ -132,39 +130,16 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
 void InvalidationTracker::HandleCrossProcessProtectNotification(uint64_t Address, uint64_t Size, ULONG Prot) {
   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
   const auto AlignedEnd = (Address + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
-  const FEXCore::IntervalList<uint64_t>::Interval ProtInterval {AlignedBase, AlignedEnd};
 
-  // Another process sees the trap's protection on a page FEX trapped, as its queries and the old protection of its
-  // protects don't come through FixMemoryInfo. So a protect of it to read-only can give back the protection it saw after
-  // it changed the page, as kernelbase's WriteProcessMemory does after making the page writable for its write, where on
-  // Windows the page stays writable. Each other protect of it records the trapped pages it covers, and the protect to
-  // read-only gives a recorded page back to RWXIntervals. Any other protect to read-only is the guest's read-only, as on
-  // Windows, and takes the page out. A page that is writable by now keeps what it had, its record included: a write
-  // fault may have untrapped it after the protect, before this runs, or a later protect of the other process made it
-  // writable again, and then the page stays writable for this process, as without this. Left open: another process that
-  // changes a page FEX trapped and later makes it read-only on purpose leaves it writable for this one, and so does an
-  // own protect to RWX between that protect and a compile that traps the page again before the queued one runs, as the
-  // order of the two is not defined. A write of this process to a recorded page that another process has given back
-  // read-only, before this runs, is an access violation, where on Windows the page is writable.
-  const bool ReadOnly = ProtIsEffectivelyExecutable(Prot) && !ProtIsWritable(Prot);
-  fextl::vector<FEXCore::IntervalList<uint64_t>::Interval> Trapped;
-  if (AlignedEnd > AlignedBase) {
+  // Wine reports the protection the guest gave a page to another process, not the trap's, so its protect to read-only is
+  // the guest's read-only and takes the page out of RWXIntervals. A page that is writable by now keeps what it had: a
+  // later protect of the other process made it writable again, or a write fault untrapped it after the protect, before
+  // this runs, and then the page stays writable for this process. Left open: an own protect to RWX between that protect
+  // and a compile that traps the page again before the queued one runs is lost, as the order of the two is not defined.
+  if (ProtIsEffectivelyExecutable(Prot) && !ProtIsWritable(Prot) && AlignedEnd > AlignedBase) {
     std::unique_lock Lock(IntervalsLock);
 
-    if (!ReadOnly) {
-      // The pages already recorded too: the notification takes them out of OtherProtectedIntervals for a protect that
-      // isn't executable
-      for (const auto* List : {&TrappedIntervals, &OtherProtectedIntervals}) {
-        for (auto Begin = AlignedBase; Begin < AlignedEnd;) {
-          const auto Query = List->Query(Begin);
-          const auto End = Query.Size ? std::min<uint64_t>(AlignedEnd, Begin + Query.Size) : AlignedEnd;
-          if (Query.Enclosed) {
-            Trapped.push_back({Begin, End});
-          }
-          Begin = End;
-        }
-      }
-    } else if (RWXIntervals.Intersect(ProtInterval) || OtherProtectedIntervals.Intersect(ProtInterval)) {
+    if (RWXIntervals.Intersect({AlignedBase, AlignedEnd})) {
       // In the cross-process work, queries go to the syscall without FixMemoryInfo, see ProcessCrossProcessWork
       for (auto Begin = AlignedBase; Begin < AlignedEnd;) {
         MEMORY_BASIC_INFORMATION Info;
@@ -173,22 +148,9 @@ void InvalidationTracker::HandleCrossProcessProtectNotification(uint64_t Address
         }
         const auto RegionEnd = std::min<uint64_t>(AlignedEnd, reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize);
         if (!ProtIsWritable(Info.Protect)) {
-          for (auto Page = Begin; Page < RegionEnd;) {
-            const auto Query = OtherProtectedIntervals.Query(Page);
-            const auto End = Query.Size ? std::min<uint64_t>(RegionEnd, Page + Query.Size) : RegionEnd;
-            if (Query.Enclosed) {
-              // Trapped again, with the trap's protection the protect gave back
-              XIntervals.Insert({Page, End});
-              RWXIntervals.Insert({Page, End});
-              TrappedIntervals.Insert({Page, End});
-              OtherProtectedIntervals.Remove({Page, End});
-            } else {
-              RWXIntervals.Remove({Page, End});
-              ForgetValidatedPages({Page, End});
-              TrappedIntervals.Remove({Page, End});
-            }
-            Page = End;
-          }
+          RWXIntervals.Remove({Begin, RegionEnd});
+          ForgetValidatedPages({Begin, RegionEnd});
+          TrappedIntervals.Remove({Begin, RegionEnd});
         }
         Begin = RegionEnd;
       }
@@ -196,20 +158,6 @@ void InvalidationTracker::HandleCrossProcessProtectNotification(uint64_t Address
   }
 
   HandleMemoryProtectionNotification(Address, Size, Prot);
-
-  // After the notification, which takes a protect that isn't executable out of every list
-  if (!Trapped.empty()) {
-    std::unique_lock Lock(IntervalsLock);
-    for (const auto& Interval : Trapped) {
-      OtherProtectedIntervals.Insert(Interval);
-    }
-  }
-}
-
-void InvalidationTracker::HandleCrossProcessWorkLost() {
-  // Any protect of the lost work may have been the change that a protect to read-only queued later gives back
-  std::unique_lock Lock(IntervalsLock);
-  OtherProtectedIntervals.Insert(TrappedIntervals);
 }
 
 bool InvalidationTracker::ProtectTakesCodeAway(uint64_t Address, uint64_t Size, ULONG Prot) {
@@ -343,7 +291,6 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
       RWXIntervals.Remove(Interval);
       ForgetValidatedPages(Interval);
       TrappedIntervals.Remove(Interval);
-      OtherProtectedIntervals.Remove(Interval);
     }
     DEPPromotedIntervals.Clear();
   }
@@ -423,7 +370,6 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
     ForgetValidatedPages({SectionBase, SectionBase + SectionSize});
     TrappedIntervals.Remove({SectionBase, SectionBase + SectionSize});
-    OtherProtectedIntervals.Remove({SectionBase, SectionBase + SectionSize});
     ForgetFetchFaultPages(SectionBase, SectionBase + SectionSize);
     ForgetSharedWritePages({SectionBase, SectionBase + SectionSize});
     UnmappingSection = {SectionBase, SectionBase + SectionSize};
@@ -463,9 +409,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
     // in FinishSectionUnmap. So a free outside of both has no block to invalidate.
     if (!XIntervals.Intersect({AlignedBase, AlignedBase + AlignedSize}) &&
         FetchFaultPages.lower_bound(AlignedBase) == FetchFaultPages.lower_bound(AlignedBase + AlignedSize)) {
-      // A page another process took out of the intervals stays recorded, see HandleCrossProcessProtectNotification, and
-      // a page a protect took out keeps its answer, see SharedWriteIntervals
-      OtherProtectedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+      // A page a protect took out of the intervals keeps its answer, see SharedWriteIntervals
       ForgetSharedWritePages({AlignedBase, AlignedBase + AlignedSize});
       return;
     }
@@ -473,7 +417,6 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
     ForgetValidatedPages({AlignedBase, AlignedBase + AlignedSize});
     TrappedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
-    OtherProtectedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
     ForgetFetchFaultPages(AlignedBase, AlignedBase + AlignedSize);
     ForgetSharedWritePages({AlignedBase, AlignedBase + AlignedSize});
   }
@@ -874,8 +817,7 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
   // each compile that reaches it. The lock is held across the query, so a change of protection or a release that
   // notifies after its syscall can't be overwritten by what the query saw before it. ThreadCreationMutex can't be taken
   // for that. The locks go in the order ThreadCreationMutex, code invalidation mutex, IntervalsLock, and a compile holds
-  // the code invalidation mutex here. OtherProtectedIntervals takes no lock of its own: it is used with IntervalsLock held
-  // exclusively. A free, protect or commit that takes code away holds that mutex from before its
+  // the code invalidation mutex here. A free, protect or commit that takes code away holds that mutex from before its
   // syscall on, see ProtectTakesCodeAway, so no compile gets here during one. An unmap doesn't, as UnmappingSection
   // already keeps what a compile finds here out of the intervals, see TrackExecutableMapping.
   // A view another mapping can write is asked about here too, see SharedWriteIntervals.

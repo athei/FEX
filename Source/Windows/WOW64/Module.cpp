@@ -1597,10 +1597,6 @@ void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
 void BTCpuFlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
   ScopedSyscallCallback Callback;
   std::scoped_lock Lock(ThreadCreationMutex);
-  // Wine flushes everything without a range when it dropped queued work, see ProcessCrossProcessWork
-  if (!Address && !Size) {
-    InvalidationTracker->HandleCrossProcessWorkLost();
-  }
   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 }
 

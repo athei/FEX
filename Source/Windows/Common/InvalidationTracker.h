@@ -44,8 +44,6 @@ public:
   void HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot, bool CodeLockHeld = false);
   // The same for a protect or commit that another process made and queued for this one, see ProcessCrossProcessWork
   void HandleCrossProcessProtectNotification(uint64_t Address, uint64_t Size, ULONG Prot);
-  // Called when Wine dropped queued work, which it does when the list was full
-  void HandleCrossProcessWorkLost();
   void HandleProcessExecuteFlagsChange(ULONG Flags);
   void HandleImageMap(std::string_view Name, uint64_t Address);
   struct InvalidateContainingSectionResult {
@@ -183,10 +181,6 @@ private:
   // exclusively, or held shared and TrappedIntervalsLock held.
   FEXCore::IntervalList<uint64_t> TrappedIntervals;
   std::mutex TrappedIntervalsLock;
-  // The pages FEX trapped that another process then gave another protection, which a protect of that process to
-  // read-only may give the trap's protection back, see HandleCrossProcessProtectNotification. Only queued work and the
-  // removals of TrappedIntervals change it, with IntervalsLock held exclusively; it has no lock of its own.
-  FEXCore::IntervalList<uint64_t> OtherProtectedIntervals;
   // Set once FEX trapped a page, so FixMemoryInfo has nothing to do before
   std::atomic<bool> AnyTrapped {false};
   const bool GuestQueriesFixed;

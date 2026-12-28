@@ -898,7 +898,24 @@ class WowSyscallHandler : public FEXCore::HLE::SyscallHandler, public FEXCore::A
 public:
   WowSyscallHandler() = default;
 
+  static bool IsAt(const FEXCore::Core::CpuStateFrame* Frame, const void* BridgeInstr) {
+    return Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstr));
+  }
+
   static void HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame) {
+    const bool IsUnixCall = IsAt(Frame, BridgeInstrs::UnixCall);
+    if (!IsUnixCall && !IsAt(Frame, BridgeInstrs::Syscall)) [[unlikely]] {
+      // An INT 2Eh of the program's own, which is no system call in 32-bit code: Windows raises an illegal instruction
+      // exception at it. The JIT can't tell the two apart, as a block from the disk cache can be used at any address
+      // that has the same code.
+      Frame->SynchronousFaultData = {
+        .FaultToTopAndGeneratedException = true,
+        .Signal = FEXCore::Core::FAULT_SIGILL,
+        .TrapNo = FEXCore::X86State::X86_TRAPNO_UD,
+      };
+      Exception::SynchronousExceptionHandler(CTX.get(), Frame);
+    }
+
     const uint32_t ReturnRIP = *(uint32_t*)(Frame->State.gregs[FEXCore::X86State::REG_RSP]); // Return address from the stack
     uint32_t ReturnRSP = Frame->State.gregs[FEXCore::X86State::REG_RSP] + 4;                 // Stack pointer after popping return address
     uint32_t ReturnRAX = 0;
@@ -906,7 +923,7 @@ public:
     // Native code may change FPCR before the thread enters the JIT again, see RestoreGuestFPCR.
     Context::SaveGuestFPCR(Frame->Thread, Context::ReadFPCR());
 
-    if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::UnixCall))) {
+    if (IsUnixCall) {
       struct StackLayout {
         unixlib_handle_t Handle;
         UINT32 ID;
@@ -923,7 +940,7 @@ public:
       Context::LockJITContext();
       ProcessCrossProcessWork();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
-    } else if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::Syscall))) {
+    } else {
       const uint32_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];
 
       Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP;

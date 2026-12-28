@@ -200,6 +200,15 @@ static inline EXCEPTION_RECORD HandleGuestException(TMutex& ThreadCreationMutex,
           Dst.NumberParameters = 1;
           Dst.ExceptionInformation[0] = 0;
           return Dst;
+        case 4:
+          if (sizeof(TReg) == 8) {
+            // What Windows does in 64-bit code is not known
+            return AccessViolationAtUnknownAddress();
+          }
+          Rip += 2;
+          Dst.ExceptionAddress = reinterpret_cast<void*>(Rip - 1);
+          Dst.ExceptionCode = EXCEPTION_INT_OVERFLOW;
+          return Dst;
         case 0x29:
           Dst.ExceptionCode = STATUS_STACK_BUFFER_OVERRUN;
           Dst.ExceptionFlags = EXCEPTION_NONCONTINUABLE;

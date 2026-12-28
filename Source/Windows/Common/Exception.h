@@ -165,6 +165,15 @@ static inline EXCEPTION_RECORD HandleGuestException(TMutex& ThreadCreationMutex,
   Dst.ExceptionFlags = 0;
   Dst.NumberParameters = 0;
 
+  // What Windows makes of a #GP that is not from a privileged instruction
+  const auto AccessViolationAtUnknownAddress = [&Dst] {
+    Dst.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+    Dst.NumberParameters = 2;
+    Dst.ExceptionInformation[0] = 0;
+    Dst.ExceptionInformation[1] = static_cast<TReg>(~TReg {0});
+    return Dst;
+  };
+
   switch (Fault.Signal) {
   case FEXCore::Core::FAULT_SIGILL: Dst.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION; return Dst;
   case FEXCore::Core::FAULT_SIGTRAP:
@@ -208,21 +217,14 @@ static inline EXCEPTION_RECORD HandleGuestException(TMutex& ThreadCreationMutex,
           Dst.ExceptionInformation[0] = Rax;
           // Note that ExceptionAddress doesn't equal the reported context RIP here, this discrepancy expected and not having it can trigger anti-debug logic.
           return Dst;
-        default: LogMan::Msg::EFmt("Unknown interrupt: 0x{:X}", Fault.err_code >> 3); break;
+        default: return AccessViolationAtUnknownAddress(); // An interrupt that programs may not raise
         }
       } else if (IsSegmentLoad<TReg>(ThreadCreationMutex, Rip)) {
-        // As on Windows, a #GP that is not from a privileged instruction, here from the segment checks of a segment
-        // register load, is an access violation at an unknown address.
-        Dst.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
-        Dst.NumberParameters = 2;
-        Dst.ExceptionInformation[0] = 0;
-        Dst.ExceptionInformation[1] = static_cast<TReg>(~TReg {0});
-        return Dst;
+        return AccessViolationAtUnknownAddress();
       } else {
         Dst.ExceptionCode = EXCEPTION_PRIV_INSTRUCTION;
         return Dst;
       }
-      break;
     case FEXCore::X86State::X86_TRAPNO_OF: Dst.ExceptionCode = EXCEPTION_INT_OVERFLOW; return Dst;
     case FEXCore::X86State::X86_TRAPNO_PF:
       // A page-fault raised by an explicit break in JIT code is always an execute fault

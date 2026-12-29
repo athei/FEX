@@ -198,6 +198,15 @@ private:
   };
   fextl::vector<PendingJumpThunk> PendingJumpThunks;
 
+#ifdef _WIN32
+  // The suspend checks of the entry points. Their brks follow the code of the blocks, see EmitSuspendInterrupts.
+  struct PendingSuspendInterrupt {
+    ARMEmitter::BackwardLabel Check;
+    ARMEmitter::ForwardLabel Interrupt;
+  };
+  fextl::vector<PendingSuspendInterrupt> PendingSuspendInterrupts;
+#endif
+
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
 
   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
@@ -739,6 +748,7 @@ private:
 
   void EmitPendingInterruptFaultCheck();
   void EmitSuspendInterruptCheck();
+  void EmitSuspendInterrupts();
   // Whether EmitSuspendInterruptCheck emits any code, and EmitBackEdge more than
   // a branch.
   bool HasSuspendInterruptCheck() const;

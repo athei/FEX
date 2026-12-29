@@ -2368,5 +2368,14 @@ uint64_t FaultSafeCopyResumePC(uint64_t ProgramCounter) {
   return 0;
 }
 
+bool HandleSuspendInterrupt(uint64_t& ProgramCounter) {
+  const auto* Insts = reinterpret_cast<const uint32_t*>(ProgramCounter);
+  if (Insts[0] == ENTRY_SUSPEND_INST) {
+    // The offset is the low 26 bits of the branch, in instructions
+    ProgramCounter += 4 + (static_cast<int32_t>(Insts[1] << 6) >> 4);
+    return true;
+  }
+  return Insts[0] == SUSPEND_INST;
+}
 
 } // namespace FEXCore::ArchHelpers::Arm64

@@ -779,8 +779,7 @@ static void ResumeAtLoopTop(CONTEXT* Context, bool SingleInst) {
 }
 
 bool HandleSuspendInterrupt(CONTEXT* Context) {
-  static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
-  if (*reinterpret_cast<uint32_t*>(Context->Pc) != SuspendTrapMagic) {
+  if (!FEXCore::ArchHelpers::Arm64::HandleSuspendInterrupt(Context->Pc)) {
     return false;
   }
 

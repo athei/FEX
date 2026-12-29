@@ -37,6 +37,25 @@ FEX_DEFAULT_VISIBILITY std::optional<int32_t> HandleUnalignedAccess(
   FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType, uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT = true);
 
 /**
+ * @brief The instructions that the JIT runs on Windows when the thread has to suspend.
+ *
+ * SUSPEND_INST is where the check is. ENTRY_SUSPEND_INST is that of an entry point, at the end of the unit, with a branch
+ * back to the check behind it.
+ */
+constexpr uint32_t SUSPEND_INST = 0xD4395FC0;       // brk #0xCAFE
+constexpr uint32_t ENTRY_SUSPEND_INST = 0xD4395FA0; // brk #0xCAFD
+
+/**
+ * @brief Handles an illegal instruction exception in JIT code or the dispatcher that comes from a suspend check.
+ *
+ * Changes ProgramCounter to the check, as the guest state is reconstructed from the host address. The registers are those
+ * of a thread there. The frontend then suspends the thread and resumes at the top of the dispatcher loop.
+ *
+ * @return false if the exception is another one.
+ */
+FEX_DEFAULT_VISIBILITY bool HandleSuspendInterrupt(uint64_t& ProgramCounter);
+
+/**
  * @brief The guest memory that HandleUnalignedAccess accesses itself for an instruction.
  */
 struct UnalignedOperand {

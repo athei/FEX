@@ -1291,10 +1291,9 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     return false;
   }
 
-  // The JIT (in CompileBlock) emits code to check the suspend doorbell at the start of every block and at every backward branch, and run
-  // the following instruction if it is set. Nothing runs past it: the context is replaced below.
-  static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
-  if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && *reinterpret_cast<uint32_t*>(NativeContext->Pc) == SuspendTrapMagic) {
+  // The JIT (in EmitJITCode) emits code to check the suspend doorbell at the start of every block and at every backward branch, and raise
+  // this exception if it is set. Nothing runs past it: the context is replaced below.
+  if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && FEXCore::ArchHelpers::Arm64::HandleSuspendInterrupt(NativeContext->Pc)) {
     Exception::ReconstructThreadState(Thread, *NativeContext);
     *NativeContext = Exception::StoreStateToPackedECContext(Thread, NativeContext->Fpcr, NativeContext->Fpsr);
     LogMan::Msg::DFmt("Suspending: RIP: {:X} SP: {:X}", NativeContext->Pc, NativeContext->Sp);

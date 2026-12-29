@@ -26,6 +26,7 @@ $end_info$
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
+#include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/EnumUtils.h>
 #include <FEXCore/Utils/LogManager.h>
@@ -802,10 +803,6 @@ void Arm64JITCore::EmitTFCheck() {
   (void)Bind(&l_TFUnset);
 }
 
-#ifdef _WIN32
-static constexpr uint16_t SuspendMagic {0xCAFE};
-#endif
-
 void Arm64JITCore::EmitPendingInterruptFaultCheck() {
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
     // Trigger a fault if there are any pending interrupts
@@ -826,11 +823,23 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
   EmitPendingInterruptFaultCheck();
 
 #ifdef _WIN32
+  // Every entry runs this, so it takes no branch unless there is a suspend.
+  auto& Pending = PendingSuspendInterrupts.emplace_back();
+  (void)Bind(&Pending.Check);
   ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
-  ARMEmitter::ForwardLabel l_NoSuspend;
-  (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
-  brk(SuspendMagic);
-  (void)Bind(&l_NoSuspend);
+  cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP2, &Pending.Interrupt);
+#endif
+}
+
+void Arm64JITCore::EmitSuspendInterrupts() {
+#ifdef _WIN32
+  for (auto& Pending : PendingSuspendInterrupts) {
+    BindOrRestart(&Pending.Interrupt);
+    dc32(FEXCore::ArchHelpers::Arm64::ENTRY_SUSPEND_INST);
+    // Never runs. It tells HandleSuspendInterrupt which entry point this is.
+    b_OrRestart(&Pending.Check);
+  }
+  PendingSuspendInterrupts.clear();
 #endif
 }
 
@@ -850,7 +859,7 @@ void Arm64JITCore::EmitBackEdge(ARMEmitter::BiDirectionalLabel* Target) {
   // Target itself instead of over the brk to a separate branch.
   ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
   cbz_OrRestart(ARMEmitter::Size::i32Bit, TMP2, Target);
-  brk(SuspendMagic);
+  dc32(FEXCore::ArchHelpers::Arm64::SUSPEND_INST);
 #else
   b_OrRestart(Target);
 #endif
@@ -942,6 +951,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   JumpTargets.clear();
   CallReturnTargets.clear();
   PendingJumpThunks.clear();
+#ifdef _WIN32
+  PendingSuspendInterrupts.clear();
+#endif
   X87PCWideBinops.clear();
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
@@ -1204,6 +1216,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   // Out of the way of the blocks, as they are rarely taken.
   EmitX87PCWideBinops();
+  EmitSuspendInterrupts();
 
   ARMEmitter::ForwardLabel l_ExitLink;
   for (auto& PendingJumpThunk : PendingJumpThunks) {

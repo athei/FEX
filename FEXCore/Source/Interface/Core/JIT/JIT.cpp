@@ -546,7 +546,23 @@ void SetReturnTargetDropped([[maybe_unused]] uint64_t HostCode, [[maybe_unused]]
   auto* Inst = reinterpret_cast<uint32_t*>(HostCode) - 1;
   LOGMAN_THROW_A_FMT(*Inst == RETURN_TARGET_INST || *Inst == DROPPED_RETURN_TARGET_INST, "Not an entry point: {:x}", HostCode);
   std::atomic_ref<uint32_t>(*Inst).store(Dropped ? DROPPED_RETURN_TARGET_INST : RETURN_TARGET_INST, std::memory_order::relaxed);
-  ARMEmitter::Emitter::ClearICache(Inst, 4);
+#endif
+}
+
+void FlushReturnTargets([[maybe_unused]] std::span<const uint64_t> HostCodes) {
+#ifdef _WIN32
+  if (HostCodes.empty()) {
+    return;
+  }
+
+  for (const uint64_t HostCode : HostCodes) {
+    __asm volatile("dc cvau, %0" ::"r"(HostCode - 4) : "memory");
+  }
+  __asm volatile("dsb ish" ::: "memory");
+  for (const uint64_t HostCode : HostCodes) {
+    __asm volatile("ic ivau, %0" ::"r"(HostCode - 4) : "memory");
+  }
+  __asm volatile("dsb ish; isb" ::: "memory");
 #endif
 }
 

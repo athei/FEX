@@ -1316,9 +1316,12 @@ uintptr_t ContextImpl::MapKeptBlock(FEXCore::Core::InternalThreadState* Thread, 
     {
       auto lk = Shared->AcquireWriteLock();
       FEXCore::Allocator::ScopedJITWrite JITWrite;
+      fextl::vector<uint64_t> ReturnTargets;
       for (const auto& [_, Host] : Block->EntryPoints) {
         CPU::SetReturnTargetDropped(reinterpret_cast<uintptr_t>(Host), false);
+        ReturnTargets.push_back(reinterpret_cast<uintptr_t>(Host));
       }
+      CPU::FlushReturnTargets(ReturnTargets);
     }
 
     uintptr_t HostCode {};

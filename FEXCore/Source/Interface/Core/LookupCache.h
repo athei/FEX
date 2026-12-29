@@ -182,8 +182,9 @@ struct GuestToHostMap {
   }
 
   // Drops the blocks of the address that touch the pages. If that is the one in BlockList, one that is left takes its
-  // place, so that a drop of its own pages finds it.
-  bool Erase(uint64_t Address, uint64_t FirstPage, uint64_t LastPage, const LookupCacheWriteLockToken&) {
+  // place, so that a drop of its own pages finds it. Adds the host code of the dropped ones to ReturnTargets, for
+  // FlushReturnTargets.
+  bool Erase(uint64_t Address, uint64_t FirstPage, uint64_t LastPage, fextl::vector<uint64_t>& ReturnTargets, const LookupCacheWriteLockToken&) {
     const auto Block = BlockList.find(Address);
     if (Block == BlockList.end()) {
       return false;
@@ -196,6 +197,7 @@ struct GuestToHostMap {
                            });
       if (Touched) {
         CPU::SetReturnTargetDropped(Entry.HostCode, true);
+        ReturnTargets.push_back(Entry.HostCode);
       }
       return Touched;
     };
@@ -237,10 +239,11 @@ struct GuestToHostMap {
     const uint64_t LastPage = (Start + Length - 1) >> 12;
     auto lower = CodePages.lower_bound(FirstPage);
     auto upper = CodePages.upper_bound(LastPage);
+    fextl::vector<uint64_t> ReturnTargets;
 
     for (auto it = lower; it != upper; it++) {
       for (const auto& Entry : it->second) {
-        if (Erase(Entry, FirstPage, LastPage, lk)) {
+        if (Erase(Entry, FirstPage, LastPage, ReturnTargets, lk)) {
           if (DroppedBlocks.size() >= MAX_DROPPED_BLOCKS) {
             DroppedBlocks.clear();
           }
@@ -249,6 +252,7 @@ struct GuestToHostMap {
       }
     }
     CodePages.erase(lower, upper);
+    CPU::FlushReturnTargets(ReturnTargets);
   }
 
   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,

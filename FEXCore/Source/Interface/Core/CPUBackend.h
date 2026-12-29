@@ -47,10 +47,18 @@ namespace CPU {
   /**
    * @brief Makes returns to the entry point of a block that was dropped lead to the dispatcher, or into the block again.
    *
-   * A call-return stack can still lead there. Called with the lookup cache's write lock, inside a ScopedJITWrite.
+   * A call-return stack can still lead there. Called with the lookup cache's write lock, inside a ScopedJITWrite, and
+   * followed by FlushReturnTargets before the lock is released.
    * Does nothing outside of Windows, whose frontends call HandleDroppedReturnTarget.
    */
   void SetReturnTargetDropped(uint64_t HostCode, bool Dropped);
+
+  /**
+   * @brief Makes the changes of SetReturnTargetDropped visible to the instruction fetches of all threads.
+   *
+   * On Windows ClearICache is a system call, which is slow for a drop of many blocks, so this takes all of them.
+   */
+  void FlushReturnTargets(std::span<const uint64_t> HostCodes);
 
   class CPUBackend {
   public:

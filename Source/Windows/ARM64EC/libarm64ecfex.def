@@ -21,5 +21,6 @@ EXPORTS
   ThreadInit
   ThreadTerm
   UpdateProcessorInformation
+  __wine_begin_data_protect
   __wine_fix_memory_info
   __wine_notify_memory_write

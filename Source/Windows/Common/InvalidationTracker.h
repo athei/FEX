@@ -63,6 +63,12 @@ public:
   // Called after a successful free syscall, with the range it reported
   void HandleMemoryFreeNotification(uint64_t Address, uint64_t Size, bool CodeLockHeld);
 
+  // Called with ThreadCreationMutex held. Wine still checks the actual pages before changing protection.
+  bool CanTryDataProtect(uint64_t Begin, uint64_t End) {
+    std::shared_lock Lock(IntervalsLock);
+    return !DEPDisabled && !RWXIntervals.Intersect({Begin, End}) && !XIntervals.Intersect({Begin, End});
+  }
+
   // Whether a syscall giving the range the protection Prot takes code away, in which case the caller must hold the code
   // invalidation mutex from before the syscall until its intervals are updated after it. A compile reading a page that
   // goes away faults with that mutex held shared, in the middle of the decoder, and the intervals can't protect it: they

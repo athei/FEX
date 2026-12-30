@@ -1486,6 +1486,21 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
     });
 }
 
+// On success Wine must call NotifyMemoryProtect on this thread with After set, even on failure or retry.
+extern "C" BOOL __wine_begin_data_protect(void* Address, SIZE_T Size) {
+  auto* Thread = GetCPUArea().ThreadState();
+  if (!InvalidationTracker || !Thread || !Thread->FrontendPtr || GetFrontendThreadData(Thread)->InCrossProcessWork) {
+    return FALSE;
+  }
+  uint64_t Begin = reinterpret_cast<uint64_t>(Address);
+  std::unique_lock Lock(ThreadCreationMutex);
+  if (!InvalidationTracker->CanTryDataProtect(Begin, Begin + Size)) {
+    return FALSE;
+  }
+  Lock.release(); // The post notification releases ThreadCreationMutex.
+  return TRUE;
+}
+
 void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, NTSTATUS Status) {
   if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
     return;

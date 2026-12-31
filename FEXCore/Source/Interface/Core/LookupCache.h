@@ -371,6 +371,7 @@ public:
 
           CurrentL1Entries <<= 1;
           L1PointerMask = CurrentL1Entries - 1;
+          InitL1();
 
           // Update the thread's L1 pointer mask to increase how much cache it uses.
           // Since we're in C-code, this is safe to update here.
@@ -437,7 +438,7 @@ public:
     // Do L1
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
     if (L1Entry.GuestCode == Address) {
-      L1Entry.GuestCode = 0;
+      L1Entry.GuestCode = NoMatch(Address);
       // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
       // This is a soft guarantee for cross thread invalidation, as atomics are not used
       // and it hasn't been thoroughly tested
@@ -514,6 +515,19 @@ public:
   }
 
 private:
+  // What an L1 entry without a block has as its GuestCode: an address that belongs to another entry than Address, whatever the
+  // size of the cache, so no lookup finds it. With zero, a jump to address 0 would run what the HostCode has, but it has to fault.
+  constexpr static uint64_t NoMatch(uint64_t Address) {
+    return Address ^ 1;
+  }
+
+  // To call when the L1 cache was zeroed, which is right for every entry but that of address 0. Commits the memory instead of
+  // leaving that to a fault, so that a thread takes none while it is being created.
+  void InitL1() {
+    FEXCore::Allocator::VirtualCommit(reinterpret_cast<void*>(L1Pointer), FEXCore::Utils::FEX_PAGE_SIZE);
+    reinterpret_cast<LookupCacheEntry*>(L1Pointer)->GuestCode = NoMatch(0);
+  }
+
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
     L1Entry.GuestCode = GuestAddress;

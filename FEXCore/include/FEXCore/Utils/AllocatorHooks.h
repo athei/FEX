@@ -110,6 +110,11 @@ inline void VirtualFree(void* Ptr, size_t Size) {
   ::VirtualFree(Ptr, 0, MEM_RELEASE);
 }
 
+// Commits pages of a region that was allocated without Commit
+inline void VirtualCommit(void* Ptr, size_t Size) {
+  ::VirtualAlloc(Ptr, Size, MEM_COMMIT, PAGE_READWRITE);
+}
+
 inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
   // Zero the page-aligned region, preserving permissions.
   MEMORY_BASIC_INFORMATION Info;
@@ -176,6 +181,7 @@ public:
 inline void VirtualFree(void* Ptr, size_t Size) {
   FEXCore::Allocator::munmap(Ptr, Size);
 }
+inline void VirtualCommit(void* Ptr, size_t Size) {}
 inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
   ::madvise(reinterpret_cast<void*>(Ptr), Size, MADV_DONTNEED);
 }

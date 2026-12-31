@@ -175,6 +175,18 @@ void Dispatcher::EmitDispatcher() {
 
   ARMEmitter::ForwardLabel NoBlock;
 
+  // Both entries of the L1 cache set, see LookupCacheSet. Only reads them. A hit doesn't call SyscallHandler::PreCompile, as
+  // one in the JIT doesn't: what a frontend has to do before the thread goes on, it does before it gets here.
+  LoadL1SetAddress(TMP4, TMP1, RipReg);
+  for (uint32_t Offset = 0; Offset < sizeof(LookupCache::LookupCacheSet); Offset += sizeof(LookupCache::LookupCacheEntry)) {
+    ARMEmitter::ForwardLabel NoMatch;
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, TMP4, Offset);
+    sub(TMP2, TMP2, RipReg);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &NoMatch);
+    br(TMP1);
+    (void)Bind(&NoMatch);
+  }
+
   if (DisableL2Cache()) {
     (void)b(&NoBlock);
   } else {
@@ -222,13 +234,7 @@ void Dispatcher::EmitDispatcher() {
       // If we've made it here then we have a real compiled block
       {
         // update L1 cache
-        ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
-
-        // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
-        // L1Mask is pre-shifted.
-        and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
-        add(TMP1, TMP1, TMP2);
-
+        LoadL1SetAddress(TMP1, TMP2, RipReg);
         stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
 
         // Jump to the block
@@ -504,17 +510,11 @@ void Dispatcher::EmitDispatcher() {
     ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
     (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
 
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
-
     if (rip_offset) {
       add(ARMEmitter::Size::i64Bit, TMP3, TMP3, rip_offset);
     }
 
-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
-    // L1Mask is pre-shifted.
-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
-    add(TMP1, TMP1, TMP2);
-
+    LoadL1SetAddress(TMP1, TMP2, TMP3);
     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
 
     sub(TMP1, TMP1, TMP3);

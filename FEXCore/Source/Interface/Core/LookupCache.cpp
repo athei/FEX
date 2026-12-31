@@ -70,10 +70,10 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
 
   if (DynamicL1Cache()) {
     // Start at minimum size when dynamic.
-    L1PointerMask = MIN_L1_ENTRIES - 1;
+    L1PointerMask = L1SetMask(MIN_L1_ENTRIES);
   } else {
     // Start at maximum instead.
-    L1PointerMask = MAX_L1_ENTRIES - 1;
+    L1PointerMask = L1SetMask(MAX_L1_ENTRIES);
   }
   InitL1();
 }

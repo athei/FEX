@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
+#include "Interface/Core/LookupCache.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Context/Context.h"
 
@@ -887,6 +888,14 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
 
     ldp<ARMEmitter::IndexType::OFFSET>(REG_PF.W(), REG_AF.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.pf_raw));
   }
+}
+
+void Arm64Emitter::LoadL1SetAddress(ARMEmitter::XRegister Dst, ARMEmitter::XRegister Mask, ARMEmitter::XRegister Rip) {
+  ldp<ARMEmitter::IndexType::OFFSET>(Dst, Mask, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+  // L1Mask is pre-shifted by the size of a set, which takes the place of the bits below L1_INDEX_SHIFT.
+  and_(ARMEmitter::Size::i64Bit, Mask, Mask, Rip, ARMEmitter::ShiftType::LSL,
+       FEXCore::ilog2(sizeof(LookupCache::LookupCacheSet)) - LookupCache::L1_INDEX_SHIFT);
+  add(Dst, Dst, Mask);
 }
 
 void Arm64Emitter::PushVectorRegisters(ARMEmitter::Register TmpReg, bool SVE256Regs, std::span<const ARMEmitter::VRegister> VRegs) {

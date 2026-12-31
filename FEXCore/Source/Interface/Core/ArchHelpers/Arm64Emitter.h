@@ -179,6 +179,9 @@ protected:
     FillStaticRegs({});
   }
 
+  // Loads the address of the L1 lookup cache set of the guest address in Rip into Dst, as LookupCache::L1Set does.
+  void LoadL1SetAddress(ARMEmitter::XRegister Dst, ARMEmitter::XRegister Mask, ARMEmitter::XRegister Rip);
+
   // Register 0-18 + 29 + 30 are caller saved
   static constexpr uint32_t CALLER_GPR_MASK = 0b0110'0000'0000'0111'1111'1111'1111'1111U;
 

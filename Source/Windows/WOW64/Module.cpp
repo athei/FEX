@@ -794,6 +794,9 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
   // Yield to the suspender
   UnlockJITContext();
   LockJITContext();
+  // The suspender may have written the thread's code from another process. The dispatcher can find the old block without a
+  // compile, which would do this.
+  ProcessCrossProcessWork();
 
   // Resuming restores FPCR from Context, so give it the rounding mode and flush to zero LockJITContext gave FPCR, which
   // a context the suspender set may have changed.

@@ -4272,6 +4272,10 @@ void OpDispatchBuilder::Finalize() {
 
     // We haven't emitted. Dump out to the dispatcher
     SetCurrentCodeBlock(Handler.second.BlockEntry);
+    StartNewBlock();
+    if (Handler.second.IsEntryPoint) {
+      LeftOutEntryPoints.push_back(Handler.first);
+    }
     ExitFunction(_InlineEntrypointOffset(GPRSize, Handler.first - Entry));
   }
 }
@@ -5055,6 +5059,7 @@ void OpDispatchBuilder::ResetWorkingList() {
   IREmitter::ReownOrClaimBuffer();
 
   JumpTargets.clear();
+  LeftOutEntryPoints.clear();
   BlockSetRIP = false;
   DecodeFailure = false;
   ShouldDump = false;

@@ -405,13 +405,14 @@ private:
 /**
  * @brief Thread pool allocator that allocates and frees objects that uses mmap, with a guard page.
  *
- * The last page of the size provided has the guard.
+ * The last page of the size provided has the guard. A buffer of several parts of the same size has one in the last page of each.
  */
 class PooledAllocatorVirtualWithGuard final : public IntrusivePooledAllocator {
 public:
   PooledAllocatorVirtualWithGuard() = default;
-  PooledAllocatorVirtualWithGuard(const char* Name)
-    : Name {Name} {}
+  PooledAllocatorVirtualWithGuard(const char* Name, size_t Parts = 1)
+    : Name {Name}
+    , Parts {Parts} {}
 
   virtual ~PooledAllocatorVirtualWithGuard() {
     FreeAllBuffers();
@@ -420,10 +421,12 @@ public:
 private:
   void* Alloc(size_t Size) override {
     auto Ptr = FEXCore::Allocator::VirtualAlloc(Size);
-    uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
-    if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
-                                            FEXCore::Allocator::ProtectOptions::None)) {
-      LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
+    for (size_t Part = 1; Part <= Parts; ++Part) {
+      uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size / Parts * Part - 1, FEXCore::Utils::FEX_PAGE_SIZE);
+      if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
+                                              FEXCore::Allocator::ProtectOptions::None)) {
+        LogMan::Msg::EFmt("Failed to mprotect last page of buffer.");
+      }
     }
     if (Name) {
       FEXCore::Allocator::VirtualName(Name, Ptr, Size);
@@ -436,6 +439,7 @@ private:
   }
 
   const char* Name {};
+  size_t Parts {1};
 };
 
 /**

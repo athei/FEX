@@ -463,7 +463,8 @@ public:
 
   FEXCore::JITSymbols Symbols;
 
-  FEXCore::Utils::PooledAllocatorVirtual OpDispatcherAllocator {"FEXMem_OpDispatcher"};
+  // The two parts are those of DualIntrusiveAllocatorThreadPool
+  FEXCore::Utils::PooledAllocatorVirtualWithGuard OpDispatcherAllocator {"FEXMem_OpDispatcher", 2};
   FEXCore::Utils::PooledAllocatorVirtual FrontendAllocator {"FEXMem_Frontend"};
   FEXCore::Utils::PooledAllocatorVirtualWithGuard CPUBackendAllocator {"FEXMem_CPUBackend"};
 

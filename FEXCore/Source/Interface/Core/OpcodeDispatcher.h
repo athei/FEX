@@ -373,6 +373,11 @@ public:
                      bool Is64BitMode, bool MonoBackpatcherBlock);
   void Finalize();
 
+  // The entry points for which Finalize only made an exit
+  const fextl::vector<uint64_t>& GetLeftOutEntryPoints() const {
+    return LeftOutEntryPoints;
+  }
+
   // Dispatch builder functions
 #define OpcodeArgs [[maybe_unused]] FEXCore::X86Tables::DecodedOp Op
 
@@ -1498,6 +1503,8 @@ private:
   // and that immediate.
   uint64_t X87TestNextPC {X87NoPC};
   uint64_t X87TestMask {};
+
+  fextl::vector<uint64_t> LeftOutEntryPoints;
 
   struct JumpTargetInfo {
     Ref BlockEntry;

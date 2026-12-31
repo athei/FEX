@@ -897,6 +897,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 #endif
 
     for (size_t j = 0; j < CodeBlocks.size(); ++j) {
+      // Finalize lets the blocks that are left out leave for their address
+      if (Thread->OpDispatcher->IsBufferNearlyFull()) {
+        break;
+      }
+
       const auto& Block = CodeBlocks[j];
 
       // Dispatch failures and invalid instructions terminate only the decoded
@@ -1095,7 +1100,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           return {std::nullopt, 0, 0, 0, 0};
         }
 
-        if (NeedsBlockEnd) {
+        // Long blocks of instructions that need a lot of IR, such as FNSAVE, end before their IR fills the buffer
+        const bool OutOfRoom = i + 1 != InstsInBlock && Thread->OpDispatcher->IsBufferNearlyFull();
+
+        if (NeedsBlockEnd || OutOfRoom) {
           // We had some instructions. Early exit
           Thread->OpDispatcher->ExitFunction(
             Thread->OpDispatcher->_InlineEntrypointOffset(GPRSize, Block.Entry + BlockInstructionsLength - GuestRIP));
@@ -1191,6 +1199,12 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
 
   auto CompiledCode = Thread->CPUBackend->EmitJITCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, DebugData.get(), TFSet);
+
+  // A call in this function can return to an entry point that was left out, but a lookup of its address must not find it: it
+  // leaves for that address, and would run forever.
+  for (const auto Address : Thread->OpDispatcher->GetLeftOutEntryPoints()) {
+    CompiledCode.EntryPoints.erase(Address);
+  }
 
   // Release the IR
   Thread->OpDispatcher->DelayedDisownBuffer();

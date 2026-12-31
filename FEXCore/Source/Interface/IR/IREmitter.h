@@ -20,10 +20,19 @@ namespace FEXCore::IR {
 class IREmitter {
 public:
   IREmitter(FEXCore::Utils::IntrusivePooledAllocator& ThreadAllocator, bool SupportsTSOImm9)
-    : DualListData {ThreadAllocator, 8 * 1024 * 1024}
+    : DualListData {ThreadAllocator, IR_BUFFER_SIZE}
     , SupportsTSOImm9(SupportsTSOImm9) {}
 
   virtual ~IREmitter() = default;
+
+  // Whether the function has so much IR that no instruction may be added. What is left of the buffer is for the last
+  // instruction, 8 KB at most, the exits of the blocks that are left out, and what the passes add. The most seen of that is
+  // 4.4 MB of nodes, for 5000 FXTRACT with full SMC checks. Release builds don't check the buffer when a node is added, but
+  // the nodes and the operations each end at a guard page. Only pages that were used take memory.
+  [[nodiscard]]
+  bool IsBufferNearlyFull() const {
+    return std::max(DualListData.DataSize(), DualListData.ListSize()) > IR_BUFFER_LIMIT;
+  }
 
   void ReownOrClaimBuffer() {
     DualListData.ReownOrClaimBuffer();
@@ -548,6 +557,10 @@ public:
   void SetCurrentCodeBlock(Ref Node);
 
 protected:
+  // Of the nodes and of their operations each
+  static constexpr size_t IR_BUFFER_SIZE = 16 * 1024 * 1024;
+  static constexpr size_t IR_BUFFER_LIMIT = 7 * 1024 * 1024;
+
   void RemoveArgUses(Ref Node);
 
   Ref CreateNode(IROp_Header* Op) {

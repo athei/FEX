@@ -595,15 +595,20 @@ private:
     FEXCore::UncheckedLongJump::LongJump(ThreadState->RestartJump, FEXCore::ToUnderlying(RestartOptions::Control::EnableFarARM64Jumps));
   }
 
-  template<ARMEmitter::IsLabel T>
-  void adr_OrRestart(ARMEmitter::Register rd, T* Label) {
-    if (RequiresFarARM64Jumps) {
-      if (LongAddressGen(rd, Label) == ARMEmitter::BranchEncodeSucceeded::Failure) {
-        ERROR_AND_DIE_FMT("Unable to encode long ADR.");
-      }
+  void adr_OrRestart(ARMEmitter::Register rd, const ARMEmitter::BackwardLabel* Label) {
+    if (adr(rd, Label) == ARMEmitter::BranchEncodeSucceeded::Success) {
       return;
     }
-    if (adr(rd, Label) == ARMEmitter::BranchEncodeSucceeded::Success) {
+    if (RequiresFarARM64Jumps) {
+      // The code is copied to an address with another offset in its page, so an ADRP, as LongAddressGen emits, would give
+      // another address there. HandleDroppedReturnTarget reads these two.
+      const uint64_t Distance = GetCursorAddress<uint8_t*>() - Label->Location;
+      const uint64_t Pages = Distance >> 12;
+      if (Pages >= 4096) {
+        ERROR_AND_DIE_FMT("Unable to encode the address of a label more than 16 MB away");
+      }
+      adr(rd, static_cast<uint32_t>(-static_cast<int64_t>(Distance & 0xFFF)));
+      sub(ARMEmitter::Size::i64Bit, rd, rd, Pages, true);
       return;
     }
 

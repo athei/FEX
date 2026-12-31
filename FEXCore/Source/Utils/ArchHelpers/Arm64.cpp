@@ -2385,16 +2385,14 @@ bool HandleDroppedReturnTarget(FEXCore::Core::InternalThreadState* Thread, uint6
     return false;
   }
 
-  // The entry point begins with the address of the block's header: an ADR, or an ADRP and possibly an ADD, see LongAddressGen
+  // The entry point begins with the address of the block's header: an ADR, and a SUB of 4K units in a block with more than
+  // 1 MB of code, see adr_OrRestart
   ProgramCounter += 4;
   const uint32_t Address = Insts[1];
   const int64_t Offset = static_cast<int32_t>(((Address >> 5) & 0x7'FFFF) << 13 | ((Address >> 29) & 0b11) << 11) >> 11;
   uint64_t Header = ProgramCounter + Offset;
-  if (Address >> 31) {
-    Header = (ProgramCounter & ~0xFFFULL) + Offset * 4096;
-    if ((Insts[2] & 0xFFC0'0000) == 0x9100'0000) {
-      Header += (Insts[2] >> 10) & 0xFFF;
-    }
+  if ((Insts[2] & 0xFFC0'0000) == 0xD140'0000) {
+    Header -= static_cast<uint64_t>((Insts[2] >> 10) & 0xFFF) << 12;
   }
   Thread->CurrentFrame->State.InlineJITBlockHeader = Header;
   return true;

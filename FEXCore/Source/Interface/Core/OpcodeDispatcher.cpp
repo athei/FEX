@@ -991,18 +991,45 @@ void OpDispatchBuilder::JUMPAbsoluteOp(OpcodeArgs) {
   ExitFunction(RIPOffset);
 }
 
-void OpDispatchBuilder::JUMPFARIndirectOp(OpcodeArgs) {
+void OpDispatchBuilder::JUMPFAROp(OpcodeArgs) {
+  // JMP ptr16:32, which only 32-bit code has, holds the far pointer itself, JMP m16:32 has its address
+  const bool IsDirect = Op->Src[0].IsLiteral();
+  if (IsDirect && (Op->Flags & X86Tables::DecodeFlags::FLAG_OPERAND_SIZE)) {
+    // JMP ptr16:16
+    UnimplementedOp(Op);
+    return;
+  }
+
   // Calculate flags early.
   CalculateDeferredFlags();
 
   BlockSetRIP = true;
   // This is just an unconditional jump
-  // This uses ModRM to determine its location
   // No way to use this effectively in multiblock
-  Ref Src = MakeSegmentAddress(Op, Op->Dest);
-  AddressMode SrcCS = {.Base = Src, .Offset = 4, .AddrSize = OpSize::i64Bit};
+  // The direct one reads its pointer at run time too: the disk cache can use a block for the same bytes at another
+  // address, and moves a constant target along.
+  const auto LoadSelector = [&](Ref Src) {
+    AddressMode SrcCS = {.Base = Src, .Offset = 4, .AddrSize = OpSize::i64Bit};
+    return _LoadMemGPRAutoTSO(OpSize::i16Bit, SrcCS, OpSize::i8Bit);
+  };
+  const auto PointerAddress = [&] {
+    return IsDirect ? GetRelocatedPC(Op, -6) : MakeSegmentAddress(Op, Op->Dest);
+  };
+
+  // Raises #GP before changing any state. The indirect jump doesn't check for the Linux frontend, as FEX's other far
+  // branches through memory.
+#ifdef _WIN32
+  const bool ChecksSelector = true;
+#else
+  const bool ChecksSelector = IsDirect;
+#endif
+  if (ChecksSelector) {
+    RaiseGPIf(Op, SegmentLoadFaults(LoadSelector(PointerAddress()), FEXCore::X86Tables::DecodeFlags::FLAG_CS_PREFIX));
+  }
+
+  Ref Src = PointerAddress();
   auto RIPOffset = _LoadMemGPRAutoTSO(OpSize::i32Bit, Src, OpSize::i8Bit);
-  auto NewSegmentCS = _LoadMemGPRAutoTSO(OpSize::i16Bit, SrcCS, OpSize::i8Bit);
+  auto NewSegmentCS = LoadSelector(Src);
 
   // Set up the new CSSegment.
   _StoreContextGPR(OpSize::i16Bit, NewSegmentCS, offsetof(FEXCore::Core::CPUState, cs_idx));
@@ -4462,13 +4489,21 @@ Ref OpDispatchBuilder::SegmentLoadFaults(Ref Selector, uint32_t SegmentReg) {
   // Past the end of its table. The null selector, index 0 of the GDT, passes this.
   Ref Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::UGE, Index, Entries, Constant(1), Constant(0));
 
+  const bool IsSS = SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX;
+  const bool IsCS = SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_CS_PREFIX;
+
   // A null selector is legal for a data segment, but not for SS or CS.
-  if (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX || SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_CS_PREFIX) {
+  if (IsSS || IsCS) {
     Ref Null = _And(OpSize::i32Bit, Selector, Constant(0xfffc));
     Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::EQ, Null, Constant(0), Constant(1), Fault);
   }
 
-  if (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX) {
+#ifdef _WIN32
+  const bool ChecksDescriptor = IsSS || IsCS;
+#else
+  const bool ChecksDescriptor = IsSS;
+#endif
+  if (ChecksDescriptor) {
     // The rest depends on the descriptor. For a selector past the end of its table, which faults anyway, read entry 0
     // instead of past the table.
     Ref Offset =
@@ -4482,7 +4517,13 @@ Ref OpDispatchBuilder::SegmentLoadFaults(Ref Selector, uint32_t SegmentReg) {
     // leave zero read as system descriptors and fault, as the kernel, system and other code descriptors at those
     // places do on Windows. The access byte (bits 47:40) holds P (7), DPL (6:5), S (4), the code bit of the type (3)
     // and, for data, W (1); the RPL goes above it.
+    // CS takes only a present code segment of DPL 3. The frontends fill in one, of the mode the process runs in. FEX can't
+    // switch a thread to the other mode, which Windows has at 0x33 for 32-bit code.
     Ref Access = _Bfe(OpSize::i64Bit, 8, 40, Descriptor);
+    if (IsCS) {
+      Ref Checked = _And(OpSize::i32Bit, Access, Constant(0xf8));
+      return _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::NEQ, Checked, Constant(0xf8), Constant(1), Fault);
+    }
     Ref Checked = _And(OpSize::i32Bit, _Bfi(OpSize::i32Bit, 2, 8, Access, Selector), Constant(0x3fa));
     Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::NEQ, Checked, Constant(0x3f2), Constant(1), Fault);
 #else

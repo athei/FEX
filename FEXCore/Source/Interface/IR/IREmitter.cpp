@@ -102,6 +102,11 @@ void IREmitter::ReplaceAllUsesWithRange(Ref Node, Ref NewNode, AllNodesIterator 
   uintptr_t ListBegin = DualListData.ListBegin();
   auto NodeId = Node->Wrapped(ListBegin).ID();
 
+  // Without a use, the loop would go through the rest of the IR.
+  if (Node->NumUses == 0) {
+    return;
+  }
+
   while (Begin != End) {
     auto [RealNode, IROp] = Begin();
 

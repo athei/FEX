@@ -593,6 +593,19 @@ static uint16_t GetX87StatusWord(const FEXCore::Core::CPUState& State) {
          (State.flags[FEXCore::X86State::X87FLAG_C3_LOC] << 14) | State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
 }
 
+// Returns MXCSR for a context whose MxCsr ntdll made from FPCR, which holds the guest's rounding mode, FTZ and DAZ, but
+// never its exception masks. With reduced precision x87, FLDCW sets FPCR's rounding mode too: one that is the x87
+// control word's says nothing about MXCSR. In the other direction it does not help: when FLDCW or FNINIT has set round to
+// nearest over another mode of MXCSR, MXCSR becomes round to nearest as well.
+static uint32_t MXCSRFromContext(uint32_t MXCSR, uint16_t FCW, uint32_t ContextMXCSR) {
+  constexpr uint32_t Rounding = 3U << 13;
+  constexpr uint32_t FTZAndDAZ = (1U << 15) | (1U << 6);
+  const uint32_t X87Rounding = ((FCW >> 10) & 3U) << 13;
+  const bool FromX87 = X87ReducedPrecision && X87Rounding && (ContextMXCSR & Rounding) == X87Rounding;
+  const uint32_t Mask = FromX87 ? FTZAndDAZ : FTZAndDAZ | Rounding;
+  return (MXCSR & ~Mask) | (ContextMXCSR & Mask);
+}
+
 // An ARM64EC context holds the 80 bits of each x87 register (see StoreStateToPackedECContext), and has no place for the
 // x87 control, status and tag words. An x64 context that ntdll converts from one, as for every reentry into the JIT
 // through BeginSimulation, carries zeroes for the words. FromECContext is true for those: the thread's own words are
@@ -675,6 +688,10 @@ static void LoadStateFromECContext(FEXCore::Core::InternalThreadState* Thread, C
     State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (Context.FltSave.StatusWord >> 14) & 1;
     State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (Context.FltSave.StatusWord >> 11) & 0b111;
     State.AbridgedFTW = Context.FltSave.TagWord;
+  }
+
+  if ((Context.ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
+    State.mxcsr = MXCSRFromContext(State.mxcsr, State.FCW, Context.MxCsr);
   }
 
   // TODO: These are super incorrect for debug registers.

@@ -274,6 +274,11 @@ DEF_OP(SetRoundingMode) {
     lsr(ARMEmitter::Size::i64Bit, TMP2, Src, 2);
     bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 24, 1);
 
+    // Keep DAZ in FPCR.FZ16, where an ARM64EC context carries it. FZ16 applies to half-precision arithmetic alone, which
+    // the JIT never emits, and not to conversions.
+    lsr(ARMEmitter::Size::i32Bit, TMP2, MXCSR, 6);
+    bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 19, 1);
+
     if (HostSupportsAFP) {
       // Extract DAZ from MXCSR and insert to in FPCR.FIZ
       bfxil(ARMEmitter::Size::i64Bit, TMP1, MXCSR, 6, 1);

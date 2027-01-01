@@ -41,6 +41,9 @@ public:
   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;
   virtual std::optional<ExecutableFileSectionInfo> LookupExecutableFileSection(Core::InternalThreadState* Thread, uint64_t GuestAddr) = 0;
 
+  // Called before a compile, and at a serializing instruction (CPUID, IRET, SERIALIZE). The guest may run code after it that
+  // another thread wrote before, so the frontend has to drop the old code of a write it was told of but hasn't handled yet.
+  // All guest registers are in the thread's state.
   virtual void PreCompile() {}
 
   // For the split lock, see SplitLockMutex. The ID of the current thread, larger than 1, or 0 if TakeFromEndedThread

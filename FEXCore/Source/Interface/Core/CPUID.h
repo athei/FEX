@@ -61,6 +61,9 @@ public:
     return Function_Reserved(Leaf);
   }
 
+  // For the guest's CPUID, which serializes, see SyscallHandler::PreCompile
+  FEXCore::CPUID::FunctionResults RunInstruction(uint32_t Function, uint32_t Leaf) const;
+
   FEXCore::CPUID::FunctionResults RunFunctionName(uint32_t Function, uint32_t Leaf, uint32_t CPU) const {
     if (Function == 0x8000'0002U) {
       return Function_8000_0002h(Leaf, CPU % PerCPUData.size());

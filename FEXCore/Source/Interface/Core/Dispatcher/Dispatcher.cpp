@@ -641,6 +641,27 @@ void Dispatcher::EmitDispatcher() {
   }
 
   {
+    // The end of a block after a serializing instruction, with the next RIP in the state. CPUID has its own above.
+    ThreadDispatchSerializeHandler = GetCursorAddress<uint64_t>();
+
+    EmitSignalGuardedRegion([&]() {
+      SpillStaticRegs(TMP1);
+
+      ldr(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerObj));
+      ldr(ARMEmitter::XReg::x1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.PreCompileFunc));
+      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+        GenerateIndirectRuntimeCall<void, void*>(ARMEmitter::Reg::r1);
+      } else {
+        blr(ARMEmitter::Reg::r1);
+      }
+
+      FillStaticRegs();
+    });
+
+    (void)b(&LoopTop);
+  }
+
+  {
     // All dynamic and static registers are spilled coming in to this handler.
     // It's also the end of block and RIP might have changed, so we jump directly to the top of the loop.
     ThreadDispatchRemoveCodeEntry = GetCursorAddress<uint64_t>();
@@ -2739,6 +2760,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.ThreadPauseHandlerSpillSRA = ThreadPauseHandlerAddressSpillSRA;
     Ptrs.ThreadDispatchSyscallHandler = ThreadDispatchSyscallHandler;
     Ptrs.ThreadDispatchCPUIDHandler = ThreadDispatchCPUIDHandler;
+    Ptrs.ThreadDispatchSerializeHandler = ThreadDispatchSerializeHandler;
     Ptrs.ThreadDispatchRemoveCodeEntry = ThreadDispatchRemoveCodeEntry;
     Ptrs.GuestSignal_SynchronousFault = GuestSignal_SynchronousFault;
     Ptrs.SignalReturnHandler = SignalHandlerReturnAddress;

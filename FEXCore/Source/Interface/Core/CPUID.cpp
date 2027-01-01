@@ -1421,6 +1421,11 @@ FEXCore::CPUID::XCRResults CPUIDEmu::XCRFunction_0h() const {
   return Res;
 }
 
+FEXCore::CPUID::FunctionResults CPUIDEmu::RunInstruction(uint32_t Function, uint32_t Leaf) const {
+  CTX->SyscallHandler->PreCompile();
+  return RunFunction(Function, Leaf);
+}
+
 CPUIDEmu::CPUIDEmu(const FEXCore::Context::ContextImpl* ctx)
   : CTX {ctx}
   , SupportsCPUIndexInTPIDRRO {CTX->HostFeatures.SupportsCPUIndexInTPIDRRO != 0}

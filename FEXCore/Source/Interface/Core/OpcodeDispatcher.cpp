@@ -183,7 +183,7 @@ void OpDispatchBuilder::IRETOp(OpcodeArgs) {
     StoreGPRRegister(X86State::REG_RSP, SP);
   }
 
-  ExitFunction(NewRIP);
+  ExitFunction(NewRIP, BranchHint::Serialize);
   BlockSetRIP = true;
 }
 
@@ -5475,8 +5475,15 @@ void OpDispatchBuilder::StoreFenceOrCLFlush(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::SerializeOp(OpcodeArgs) {
+  // Calculate flags early.
+  CalculateDeferredFlags();
+
   _Fence(FenceType::Inst);
   _Fence(FenceType::Store);
+
+  // Code that follows may have been written before this, so it can't be in the same block
+  BlockSetRIP = true;
+  ExitFunction(_GetRelocatedPC(Op, 0, true /* Inline */), BranchHint::Serialize);
 }
 
 void OpDispatchBuilder::UMonitorOrCLRSSBSY(OpcodeArgs) {

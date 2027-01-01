@@ -389,6 +389,7 @@ struct JITPointers {
   uint64_t XCRFunction {};
   uint64_t SyscallHandlerObj {};
   uint64_t SyscallHandlerFunc {};
+  uint64_t PreCompileFunc {};
   uint64_t ExitFunctionLink {};
   uint64_t MonoBackpatcherWrite {};
   uint64_t RDRANDFallback {};
@@ -420,6 +421,7 @@ struct JITPointers {
   uint64_t ThreadPauseHandlerSpillSRA {};
   uint64_t ThreadDispatchSyscallHandler {};
   uint64_t ThreadDispatchCPUIDHandler {};
+  uint64_t ThreadDispatchSerializeHandler {};
   uint64_t ThreadDispatchRemoveCodeEntry {};
   uint64_t GuestSignal_SynchronousFault {};
   uint64_t SignalReturnHandler {};

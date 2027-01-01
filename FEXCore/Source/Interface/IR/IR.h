@@ -523,7 +523,8 @@ enum class ShiftType : uint8_t {
   ROR,
 };
 
-enum class BranchHint : uint8_t { None = 0, Call, Return, CheckTF };
+// Serialize: after a serializing instruction, see SyscallHandler::PreCompile
+enum class BranchHint : uint8_t { None = 0, Call, Return, CheckTF, Serialize };
 
 
 // Converts a size stored as an integer in to an OpSize enum.

@@ -233,9 +233,8 @@ void Dispatcher::EmitDispatcher() {
 
       // If we've made it here then we have a real compiled block
       {
-        // update L1 cache
-        LoadL1SetAddress(TMP1, TMP2, RipReg);
-        stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
+        // The entry isn't stored into the L1 cache, as the dispatcher holds no lock, see LookupCacheSet: another thread that
+        // drops the block after the load above would clear L1 before the store, and the block would stay in it.
 
         // Jump to the block
         br(TMP4);

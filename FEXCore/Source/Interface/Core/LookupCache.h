@@ -301,8 +301,7 @@ public:
   // Both read without a lock:
   // - Only the thread that owns the cache fills entries, moves them (AddL1Entry) and resizes the cache, in C++ and with the code
   //   invalidation mutex held shared. So a read never sees half of that. The dispatcher must not move entries, as it doesn't hold
-  //   the mutex: it could bring back one that another thread is invalidating. Its L2 path, which is off by default, does store
-  //   the entry it found, and has that race.
+  //   the mutex: it could bring back one that another thread is invalidating.
   // - Another thread only invalidates, with that mutex held exclusively, and all it stores is a GuestCode that never matches. So
   //   a read gets the entry as it was, also if its two halves were loaded at different times, or no match. With the old entry the
   //   thread enters the block as if it had got there before the write. The host code stays in place, see KeptBlock.

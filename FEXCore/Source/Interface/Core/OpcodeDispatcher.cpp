@@ -991,10 +991,36 @@ void OpDispatchBuilder::JUMPAbsoluteOp(OpcodeArgs) {
   ExitFunction(RIPOffset);
 }
 
-void OpDispatchBuilder::JUMPFAROp(OpcodeArgs) {
-  // JMP ptr16:32, which only 32-bit code has, holds the far pointer itself, JMP m16:32 has its address
+OpDispatchBuilder::FarPointer OpDispatchBuilder::LoadFarPointer(OpcodeArgs) {
+  // JMP and CALL ptr16:32, which only 32-bit code has, hold the far pointer themselves, those with m16:32 have its address.
+  // The direct ones read their pointer at run time too: the disk cache can use a block for the same bytes at another
+  // address, and moves a constant target along.
   const bool IsDirect = Op->Src[0].IsLiteral();
-  if (IsDirect && (Op->Flags & X86Tables::DecodeFlags::FLAG_OPERAND_SIZE)) {
+  const auto LoadSelector = [&](Ref Src) {
+    AddressMode SrcCS = {.Base = Src, .Offset = 4, .AddrSize = OpSize::i64Bit};
+    return _LoadMemGPRAutoTSO(OpSize::i16Bit, SrcCS, OpSize::i8Bit);
+  };
+  const auto PointerAddress = [&] {
+    return IsDirect ? GetRelocatedPC(Op, -6) : MakeSegmentAddress(Op, Op->Dest);
+  };
+
+  // Raises #GP before changing any state. The indirect ones don't check for the Linux frontend, as FEX's far return.
+#ifdef _WIN32
+  const bool ChecksSelector = true;
+#else
+  const bool ChecksSelector = IsDirect;
+#endif
+  if (ChecksSelector) {
+    RaiseGPIf(Op, SegmentLoadFaults(LoadSelector(PointerAddress()), FEXCore::X86Tables::DecodeFlags::FLAG_CS_PREFIX));
+  }
+
+  Ref Src = PointerAddress();
+  Ref RIPOffset = _LoadMemGPRAutoTSO(OpSize::i32Bit, Src, OpSize::i8Bit);
+  return {RIPOffset, LoadSelector(Src)};
+}
+
+void OpDispatchBuilder::JUMPFAROp(OpcodeArgs) {
+  if (Op->Src[0].IsLiteral() && (Op->Flags & X86Tables::DecodeFlags::FLAG_OPERAND_SIZE)) {
     // JMP ptr16:16
     UnimplementedOp(Op);
     return;
@@ -1006,30 +1032,7 @@ void OpDispatchBuilder::JUMPFAROp(OpcodeArgs) {
   BlockSetRIP = true;
   // This is just an unconditional jump
   // No way to use this effectively in multiblock
-  // The direct one reads its pointer at run time too: the disk cache can use a block for the same bytes at another
-  // address, and moves a constant target along.
-  const auto LoadSelector = [&](Ref Src) {
-    AddressMode SrcCS = {.Base = Src, .Offset = 4, .AddrSize = OpSize::i64Bit};
-    return _LoadMemGPRAutoTSO(OpSize::i16Bit, SrcCS, OpSize::i8Bit);
-  };
-  const auto PointerAddress = [&] {
-    return IsDirect ? GetRelocatedPC(Op, -6) : MakeSegmentAddress(Op, Op->Dest);
-  };
-
-  // Raises #GP before changing any state. The indirect jump doesn't check for the Linux frontend, as FEX's other far
-  // branches through memory.
-#ifdef _WIN32
-  const bool ChecksSelector = true;
-#else
-  const bool ChecksSelector = IsDirect;
-#endif
-  if (ChecksSelector) {
-    RaiseGPIf(Op, SegmentLoadFaults(LoadSelector(PointerAddress()), FEXCore::X86Tables::DecodeFlags::FLAG_CS_PREFIX));
-  }
-
-  Ref Src = PointerAddress();
-  auto RIPOffset = _LoadMemGPRAutoTSO(OpSize::i32Bit, Src, OpSize::i8Bit);
-  auto NewSegmentCS = LoadSelector(Src);
+  const auto [RIPOffset, NewSegmentCS] = LoadFarPointer(Op);
 
   // Set up the new CSSegment.
   _StoreContextGPR(OpSize::i16Bit, NewSegmentCS, offsetof(FEXCore::Core::CPUState, cs_idx));
@@ -1039,7 +1042,13 @@ void OpDispatchBuilder::JUMPFAROp(OpcodeArgs) {
   ExitFunction(RIPOffset);
 }
 
-void OpDispatchBuilder::CALLFARIndirectOp(OpcodeArgs) {
+void OpDispatchBuilder::CALLFAROp(OpcodeArgs) {
+  if (Op->Src[0].IsLiteral() && (Op->Flags & X86Tables::DecodeFlags::FLAG_OPERAND_SIZE)) {
+    // CALL ptr16:16
+    UnimplementedOp(Op);
+    return;
+  }
+
   const auto SrcSize = Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REX_WIDENING ? OpSize::i64Bit : OpSize::i32Bit;
 
   // Calculate flags early.
@@ -1047,14 +1056,12 @@ void OpDispatchBuilder::CALLFARIndirectOp(OpcodeArgs) {
 
   BlockSetRIP = true;
 
-  Ref Src = MakeSegmentAddress(Op, Op->Dest);
-  AddressMode SrcCS = {.Base = Src, .Offset = 4, .AddrSize = OpSize::i64Bit};
-  auto RIPOffset = _LoadMemGPRAutoTSO(OpSize::i32Bit, Src, OpSize::i8Bit);
-  auto NewSegmentCS = _LoadMemGPRAutoTSO(OpSize::i16Bit, SrcCS, OpSize::i8Bit);
+  const auto [RIPOffset, NewSegmentCS] = LoadFarPointer(Op);
   auto CurrentCS = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, cs_idx));
 
   auto NewRIP = GetRelocatedPC(Op);
 
+  // A fault in a push must leave RSP as it was. Nothing may come between the two, so that they become one STP.
   // Push the current CS
   Push(SrcSize, CurrentCS);
 
@@ -1072,6 +1079,16 @@ void OpDispatchBuilder::CALLFARIndirectOp(OpcodeArgs) {
 void OpDispatchBuilder::RETFARIndirectOp(OpcodeArgs) {
   const auto GPRSize = GetGPROpSize();
   const auto SrcSize = Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REX_WIDENING ? OpSize::i64Bit : OpSize::i32Bit;
+
+#ifdef _WIN32
+  {
+    // As in IRETOp, before the pops below move RSP. The Linux frontend doesn't check, as for the far branches through
+    // memory.
+    Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
+    Ref NewCS = _LoadMemGPR(OpSize::i16Bit, Add(OpSize::i64Bit, OldSP, IR::OpSizeToSize(SrcSize)), OpSize::i16Bit);
+    RaiseGPIf(Op, SegmentLoadFaults(NewCS, FEXCore::X86Tables::DecodeFlags::FLAG_CS_PREFIX));
+  }
+#endif
 
   Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
   Ref NewRIP = Pop(SrcSize, SP);

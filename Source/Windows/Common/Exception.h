@@ -90,8 +90,8 @@ static inline const uint8_t* SkipPrefixes(const uint8_t* Code) {
   return nullptr;
 }
 
-// Whether the guest instruction at Rip loads a segment register and so raises #GP from the segment checks: IRET, a far
-// JMP, MOV to a segment register or POP of one.
+// Whether the guest instruction at Rip loads a segment register and so raises #GP from the segment checks: IRET, RETF, a
+// far JMP or CALL, MOV to a segment register or POP of one.
 template<typename TReg, typename TMutex>
 static inline bool IsSegmentLoad(TMutex& ThreadCreationMutex, TReg Rip) {
   uint8_t Instruction[16] {};
@@ -101,11 +101,16 @@ static inline bool IsSegmentLoad(TMutex& ThreadCreationMutex, TReg Rip) {
     return false;
   }
   switch (Code[0]) {
+  case 0xca: // RETF imm16
+  case 0xcb: // RETF
   case 0xcf: // IRET
   case 0x8e: // MOV Sreg, r/m16
     return true;
-  case 0xff: // JMP m16:32, /5
-    return ((Code[1] >> 3) & 0b111) == 5;
+  case 0xff: { // CALL m16:32, /3, and JMP m16:32, /5
+    const uint8_t Reg = (Code[1] >> 3) & 0b111;
+    return Reg == 3 || Reg == 5;
+  }
+  case 0x9a: // CALL ptr16:32
   case 0xea: // JMP ptr16:32
   case 0x07: // POP ES
   case 0x17: // POP SS

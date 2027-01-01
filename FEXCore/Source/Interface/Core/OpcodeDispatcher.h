@@ -428,7 +428,7 @@ public:
   void JUMPOp(OpcodeArgs);
   void JUMPAbsoluteOp(OpcodeArgs);
   void JUMPFAROp(OpcodeArgs);
-  void CALLFARIndirectOp(OpcodeArgs);
+  void CALLFAROp(OpcodeArgs);
   void RETFARIndirectOp(OpcodeArgs);
   void TESTOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX);
   void ARPLOp(OpcodeArgs);
@@ -3093,6 +3093,13 @@ private:
 
   // Non-zero when loading the selector into the segment register raises #GP.
   Ref SegmentLoadFaults(Ref Selector, uint32_t SegmentReg);
+
+  struct FarPointer {
+    Ref RIP;
+    Ref CS;
+  };
+  // The pointer of a far JMP or CALL, after the check of its selector
+  FarPointer LoadFarPointer(FEXCore::X86Tables::DecodedOp Op);
   // Raises #GP(0) at this instruction when Fault is non-zero, and continues in a new block otherwise.
   void RaiseGPIf(FEXCore::X86Tables::DecodedOp Op, Ref Fault);
 };
